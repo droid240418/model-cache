@@ -97,7 +97,8 @@ trait Cacheable
      * @throws RedisException Redis 命令执行失败或连接中断
      * @throws TypeError 应用尚未安装全局容器
      * @throws Throwable 自定义作用域、模型水合或事件监听器失败时传播原异常
-     * @prompt 首次未命中与已确认缺失都会得到空值。用连续两次查询的 SQL 次数区分这两条路径。
+     * @phpstan-impure
+     * @prompt 相同主键在事务写入或切换租户后可能返回不同结果。用连续两次查询的 SQL 次数区分未命中与已确认缺失。
      */
     public static function findFromCache($id): ?Model
     {

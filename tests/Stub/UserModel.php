@@ -20,6 +20,7 @@ use Hyperf\ModelCache\CacheableInterface;
 
 /**
  * 作为上游主键缓存和图片关联用例的用户模型。
+ * @phpstan-consistent-constructor
  * @property int $id
  * @property string $name
  * @property int $gender

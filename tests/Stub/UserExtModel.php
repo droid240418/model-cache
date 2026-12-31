@@ -23,7 +23,8 @@ use Hyperf\ModelCache\CacheableInterface;
  * @property int $count
  * @property float $float_num
  * @property string $str
- * @property string $json
+ * @phpstan-consistent-constructor
+ * @property array|null $json
  * @property Carbon $created_at
  * @property Carbon $updated_at
  * @prompt 原始 JSON 与访问器结果必须分别检查。

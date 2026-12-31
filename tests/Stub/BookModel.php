@@ -13,14 +13,15 @@ declare(strict_types=1);
 namespace HyperfTest\ModelCache\Stub;
 
 use Carbon\Carbon;
-use HyperfTest\Database\Stubs\Model\Model;
 use Hyperf\Database\Model\Relations\BelongsTo;
 use Hyperf\Database\Model\Relations\MorphOne;
+use Hyperf\DbConnection\Model\Model;
 use Hyperf\ModelCache\Cacheable;
 use Hyperf\ModelCache\CacheableInterface;
 
 /**
  * 作为带自定义缓存寿命的书籍模型验证用户和图片关联。
+ * @phpstan-consistent-constructor
  * @property int $id
  * @property int $user_id
  * @property string $title

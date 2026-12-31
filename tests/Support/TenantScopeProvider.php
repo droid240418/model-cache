@@ -20,7 +20,7 @@ final class TenantScopeProvider implements CacheScopeProvider
      * @return string 带 tenant: 前缀的请求内隔离范围，缺省租户为 1
      * @prompt 在同一请求中切换租户并复用主键，确保不会从未隔离的 Redis 实体取值。
      */
-    public function scope(Model $model): ?string
+    public function scope(Model $model): string
     {
         return 'tenant:' . Context::get('mc_test_tenant', 1);
     }

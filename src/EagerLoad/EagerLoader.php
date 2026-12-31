@@ -33,7 +33,8 @@ class EagerLoader
 {
     /**
      * 为模型集合加载指定关联并回写到原实例。
-     * @param Collection<int, Model> $collection 需要补齐关联的模型集合
+     * @template TModel of Model
+     * @param Collection<int, TModel> $collection 需要补齐关联的模型集合
      * @param array $relations 要加载的关联与约束
      * @return void
      * @throws NotFoundExceptionInterface 容器缺少所需的服务定义

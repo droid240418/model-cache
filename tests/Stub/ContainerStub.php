@@ -80,6 +80,8 @@ class ContainerStub
             throw new \LogicException('Upstream fixtures require isolated integration services.');
         }
         $container = Mockery::mock(Container::class);
+        // 池工厂依赖真实容器契约，替身还须提供框架扩展的 make 方法。
+        \PHPUnit\Framework\Assert::assertInstanceOf(Container::class, $container);
         // 单独创建列收集器，避免其他模型的元数据混入。
         $container->shouldReceive('get')->with(TableCollector::class)->andReturn(new TableCollector());
 

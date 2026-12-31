@@ -360,6 +360,7 @@ final class RuntimeTest extends TestCase
     public function testHashReplacementRemovesOldFieldsAndPreservesNullAndTtl(): void
     {
         $container = ApplicationContext::getContainer();
+        self::assertInstanceOf(\Hyperf\Di\Container::class, $container);
         // 显式选择快照处理器与默认池，便于直接检查 Hash 字段。
         $handler = $container->make(SnapshotRedisHandler::class, ['config' => new \Hyperf\ModelCache\Config(['pool' => 'default'], 'default')]);
         $key = 'mc_integration:handler:snapshot';

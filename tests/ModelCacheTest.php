@@ -557,7 +557,8 @@ class ModelCacheTest extends TestCase
         $this->assertSame(0, $redis->exists('{mc:default:m:user}:id:1', '{mc:default:m:user}:id:2'));
         // 为宏准备包含不同关联目标的父集合。
         $books = BookModel::query()->get();
-        $books->loadCache(['user']);
+        // 监听器注册的集合宏依赖动态分派，必须走集合自己的宏解析入口。
+        $books->__call('loadCache', [['user']]);
 
         // 宏执行后核对两个关联键均已写入。
         $this->assertSame(2, $redis->exists('{mc:default:m:user}:id:1', '{mc:default:m:user}:id:2'));
@@ -585,11 +586,11 @@ class ModelCacheTest extends TestCase
         $loader->load($images, ['imageable']);
 
         // 首个多态目标应根据类型字段恢复为用户。
-        $this->assertInstanceOf(UserModel::class, $images->shift()->imageable);
+        $this->assertInstanceOf(UserModel::class, $images->get(0)->imageable);
         // 相邻同类型目标也必须正确匹配各自的父记录。
-        $this->assertInstanceOf(UserModel::class, $images->shift()->imageable);
+        $this->assertInstanceOf(UserModel::class, $images->get(1)->imageable);
         // 类型切换后不能复用上一组用户模型。
-        $this->assertInstanceOf(BookModel::class, $images->shift()->imageable);
+        $this->assertInstanceOf(BookModel::class, $images->get(2)->imageable);
     }
 
     /**
@@ -735,7 +736,7 @@ class ModelCacheTest extends TestCase
                 // 观察当前协程的延迟队列，确认保存没有提前执行删除。
                 $invoker = new ClassInvoker(InvalidCacheManager::instance());
                 // 同一模型只需要一次提交后清理。
-                $this->assertSame(1, count($invoker->models));
+                $this->assertCount(1, $invoker->__get('models'));
                 Db::commit();
             } catch (Throwable $exception) {
                 // 保存或断言失败时回滚当前事务，避免未提交状态影响后续缓存检查。
@@ -786,7 +787,7 @@ class ModelCacheTest extends TestCase
                 // 查看递增操作登记的延迟失效任务。
                 $invoker = new ClassInvoker(InvalidCacheManager::instance());
                 // 单次递增只应产生一个模型任务。
-                $this->assertSame(1, count($invoker->models));
+                $this->assertCount(1, $invoker->__get('models'));
                 Db::commit();
             } catch (Throwable $exception) {
                 // 自增验证中断后撤销数据库增量，避免后续用例读到本次修改。
@@ -837,7 +838,7 @@ class ModelCacheTest extends TestCase
                 // 检查扣减是否进入事务所在协程的队列。
                 $invoker = new ClassInvoker(InvalidCacheManager::instance());
                 // 避免扣减和模型事件重复登记同一项。
-                $this->assertSame(1, count($invoker->models));
+                $this->assertCount(1, $invoker->__get('models'));
                 Db::commit();
             } catch (Throwable $exception) {
                 // 自减验证中断时回滚扣减，保持连接离开用例时不再持有事务。

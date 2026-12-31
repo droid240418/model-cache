@@ -100,7 +100,9 @@ class RedisHandlerTest extends TestCase
         $data = $handler->get($key);
         $this->assertSame(['id' => $id], $data);
         // 直接检查处理器所在的默认池，避免通过处理器反推期限。
-        $redis = ApplicationContext::getContainer()->make(RedisProxy::class, ['pool' => 'default']);
+        $container = ApplicationContext::getContainer();
+        self::assertInstanceOf(\Hyperf\Di\Container::class, $container);
+        $redis = $container->make(RedisProxy::class, ['pool' => 'default']);
         // 用服务器剩余秒数确认整数没有被当成绝对时间。
         $this->assertSame(10, $redis->ttl($key));
 

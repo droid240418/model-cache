@@ -101,7 +101,7 @@ git diff --check
 git diff --cached --check
 ```
 
-- [PHPStan 默认范围](phpstan.neon.dist) 仅含 `src` 和 `tests/Support/TestEntity.php`。改动其他 PHP 测试、夹具或脚本时，另用 `vendor/bin/phpstan analyse --no-progress` 显式列出相关路径。测试套件定义见 [phpunit.xml.dist](phpunit.xml.dist)。
+- [PHPStan 默认范围](phpstan.neon.dist) 覆盖 `src`、`tests`、`bin` 和 `publish` 下的 PHP 文件。CI 与本地使用相同的 `composer analyse` 命令。测试套件定义见 [phpunit.xml.dist](phpunit.xml.dist)。
 - 修复行为缺陷先补能复现的回归用例。ORM 对照验证结果类型、属性、事件、异常、SQL 和缓存调用次数。并发用屏障控制先后顺序，注明初始状态、暂停点和预期胜方，避免靠固定等待推测执行顺序。
 - 触及共享缓存、事务或请求生命周期时，按 README 使用可丢弃的独立 MySQL、Redis 和 Cluster 运行完整套件；涉及 Worker 时追加 `python3 bin/check-server.py`。可选依赖变化需验证缺少该依赖时的行为。禁止连接业务库、共享缓存或清空未知实例。
 - 启动前确认端口和资源归属，记录本次 PID、容器 ID、端口及停止方式。成功、失败或中断都要清理自己的临时资源并核实退出。不得停止其他人的服务。

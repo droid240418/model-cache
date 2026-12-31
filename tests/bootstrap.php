@@ -18,8 +18,6 @@ if ($file = getenv('MODEL_CACHE_TEST_CONFIG')) {
         }
     }
 }
-// The split upstream repository referenced an internal monorepo test base.
-class_alias(\Hyperf\DbConnection\Model\Model::class, 'HyperfTest\\Database\\Stubs\\Model\\Model');
 // 初始化会写入数据库，必须有隔离集成测试开关才能执行。
 if (getenv('MODEL_CACHE_INTEGRATION') === '1') {
     \HyperfTest\ModelCache\Support\Fixture::seed();

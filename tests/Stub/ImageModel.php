@@ -13,13 +13,15 @@ declare(strict_types=1);
 namespace HyperfTest\ModelCache\Stub;
 
 use Carbon\Carbon;
-use HyperfTest\Database\Stubs\Model\Model;
+use Hyperf\DbConnection\Model\Model;
 use Hyperf\Database\Model\Relations\MorphTo;
 use Hyperf\ModelCache\Cacheable;
 use Hyperf\ModelCache\CacheableInterface;
 
 /**
  * 作为多态关联的图片端验证所有者解析。
+ * @phpstan-consistent-constructor
+ * @property-read UserModel|BookModel|null $imageable
  * @property int $id
  * @property string $url
  * @property int $imageable_id

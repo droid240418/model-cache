@@ -68,6 +68,7 @@ class ManagerTest extends TestCase
     public function testFormatModel()
     {
         $container = Mockery::mock(ContainerInterface::class);
+        self::assertInstanceOf(ContainerInterface::class, $container);
         // 限定日志依赖只解析一次，避免每次水合都重新初始化。
         $container->shouldReceive('get')->once()->with(StdoutLoggerInterface::class)->andReturn(new StdoutLogger());
         // 以固定配置构造管理器，隔离宿主环境。
@@ -108,6 +109,7 @@ class ManagerTest extends TestCase
     public function testGetCacheTTL()
     {
         $container = Mockery::mock(ContainerInterface::class);
+        self::assertInstanceOf(ContainerInterface::class, $container);
         // 寿命判断共用同一管理器日志实例。
         $container->shouldReceive('get')->once()->with(StdoutLoggerInterface::class)->andReturn(new StdoutLogger());
         // 固定连接默认配置，便于比较模型覆盖值。
@@ -121,6 +123,7 @@ class ManagerTest extends TestCase
 
         ApplicationContext::setContainer($container);
         $handler = Mockery::mock(HandlerInterface::class);
+        self::assertInstanceOf(HandlerInterface::class, $handler);
         // 每次返回同样的连接默认寿命，隔离模型级覆盖。
         $handler->shouldReceive('getConfig')->andReturnUsing(function () {
             return new ModelCache\Config([
@@ -144,7 +147,7 @@ class ManagerTest extends TestCase
              * @return int 固定为 100 秒
              * @prompt 连接默认寿命是 1000 秒，保留不同的模型值才能检验覆盖顺序。
              */
-            public function getCacheTTL(): ?int
+            public function getCacheTTL(): int
             {
                 return 100;
             }
@@ -164,6 +167,7 @@ class ManagerTest extends TestCase
         parallel([static function () {
             $manager = ModelCache\InvalidCacheManager::instance();
             $model = Mockery::mock(ModelCache\CacheableInterface::class);
+            self::assertInstanceOf(ModelCache\CacheableInterface::class, $model);
             // 同一待清理模型只允许在所属上下文执行一次删除。
             $model->shouldReceive('deleteCache')->once()->andReturn(true);
             $manager->push($model);
@@ -187,6 +191,7 @@ class ManagerTest extends TestCase
     public function testGetAttributes()
     {
         $container = Mockery::mock(ContainerInterface::class);
+        self::assertInstanceOf(ContainerInterface::class, $container);
         // 为默认值合成提供独立日志出口。
         $container->shouldReceive('get')->with(StdoutLoggerInterface::class)->andReturn(new StdoutLogger());
         // 限定本轮数据库与缓存配置，避免复用前一个容器。
@@ -220,7 +225,8 @@ class ManagerTest extends TestCase
 
         // 通过测试代理检查内部补列行为，无需真实缓存后端。
         $manager = new ClassInvoker(new ManagerStub($container));
-        $handler = $manager->handlers['default'];
+        // 取构造时已注册的默认处理器，避免另建配置掩盖注册错误。
+        $handler = $manager->__get('handlers')['default'];
         $model = new /**
              * 提供属性默认值合并测试的模型映射。
              * @prompt 用替身隔离连接配置，保留模型覆盖默认值的场景。
@@ -229,7 +235,7 @@ class ManagerTest extends TestCase
             protected ?string $table = 'model';
         };
         // 只输入主键，确保新增属性来自列元数据。
-        $data = $manager->getAttributes($handler->getConfig(), $model, ['id' => 1]);
+        $data = $manager->__call('getAttributes', [$handler->getConfig(), $model, ['id' => 1]]);
 
         $this->assertSame(['str' => 'empty', 'id' => 1], $data);
     }

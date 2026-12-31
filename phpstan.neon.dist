@@ -5,5 +5,7 @@ parameters:
         - tests/analysis-bootstrap.php
     paths:
         - src
-        - tests/Support/TestEntity.php
+        - tests
+        - bin
+        - publish
     tmpDir: runtime/phpstan
