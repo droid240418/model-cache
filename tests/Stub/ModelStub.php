@@ -14,6 +14,10 @@ namespace HyperfTest\ModelCache\Stub;
 
 use Hyperf\DbConnection\Model\Model;
 
+/**
+ * 为管理器单元测试提供可派生的 ORM 模型。
+ * @prompt 按用例覆盖模型配置，避免引入真实业务依赖。
+ */
 class ModelStub extends Model
 {
     public array $fillable = ['id', 'json_data', 'str', 'float_num'];

@@ -9,10 +9,13 @@ for attempt in $(seq 1 150); do
     for port in 16380 16381 16382; do
         state=$(docker exec model-cache-test-cluster redis-cli -p "$port" cluster info)
         case "$state" in
+            # 已就绪的节点保留本轮累计状态，不能覆盖此前节点的失败。
             *cluster_state:ok*) ;;
+            # 任一主节点尚未收敛，下一轮都要重新核对全部节点。
             *) ready=false ;;
         esac
     done
+    # 三个节点在同一轮均可用后才允许集群用例开始写入。
     if [ "$ready" = true ]; then exit 0; fi
     sleep 0.2
 done

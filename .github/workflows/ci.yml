@@ -41,13 +41,15 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: pdo_mysql, redis, swoole, mbstring, dom, xml, sockets
+          extensions: pdo_mysql, pdo_sqlite, redis, swoole, mbstring, dom, xml, sockets
           ini-values: swoole.use_shortname=Off
           tools: composer:v2
           coverage: none
       - name: Resolve test tools for this PHP version
         run: composer update --no-interaction --prefer-dist --no-progress --no-plugins --no-scripts
       - run: composer validate --strict
+      - run: php bin/check-phpdoc.php
+      - run: php bin/check-intent.php
       - run: composer analyse -- --no-progress
       - name: Start isolated three-master Redis Cluster
         run: sh bin/start-cluster.sh

@@ -12,6 +12,10 @@ declare(strict_types=1);
 
 namespace HyperfTest\ModelCache\Stub;
 
+/**
+ * 用隐藏属性验证模型缓存和对外序列化的区别。
+ * @prompt 隐藏字段仍可能是完整水合必需的属性。
+ */
 class UserHiddenModel extends UserModel
 {
     protected array $hidden = ['created_at', 'updated_at'];

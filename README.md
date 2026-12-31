@@ -4,6 +4,8 @@ This is the `droid240418/model-cache` fork of `hyperf/model-cache`, based on ups
 
 The optional enhanced read path is **request scope → Redis → database**. It caches complete raw attribute snapshots, not mutable Model instances, arbitrary SELECT results, relationships or DTOs. Context caching is independent of the Model Schema library, which is not a dependency.
 
+Explicit query caching supports request scope, PSR-16 and atomic Redis storage (disabled by default). See [the design and validation report (中文)](docs/query-result-cache-sdd.md).
+
 ## Requirements and installation
 
 PHP 8.2–8.5, Hyperf 3.2, and a compatible Swoole/Engine are the supported matrix. Redis integration needs `hyperf/redis` and ext-redis in the consuming application; Context-only mode can run without them. The default metadata provider supports MySQL. Other backends require an explicit `CompleteRowMetadataProvider`; Manticore query models are not implicitly supported by the MySQL loader.
@@ -72,7 +74,74 @@ For queues, wrap **each message**, not the worker loop, in `RequestScope::run()`
 
 `spawn()` requires a coroutine scope and shares only the request cache state, not every Context value. Propagate the required tenant/auth context explicitly in the callback. Direct `Coroutine::create()` children do not automatically share a request bag. Structured children are joined before scope completion; exceptions/timeouts release waiters, and remaining children are cancelled on scope failure. Same-key parallel loads are coalesced; different keys can load in parallel. Recursive same-key loads fail explicitly. The entry cap bounds memory and bypasses memoization on overflow. `RequestScope::current()->stats()` exposes hit/load/wait/invalidation/overflow counts without IDs or business data.
 
-## Writes and consistency
+## Explicit query snapshots
+
+For request-only caching, enable both `model_cache.context.enabled` and `model_cache.query.enabled` in [the configuration](publish/model_cache.php). Use a `Cacheable` model with the standard Builder inside the middleware or `RequestScope::run()`. This feature is independent of the primary-key `models` list. Leave `query.store` null for the following example.
+
+```php
+$read = fn () => Movie::query()->where('category_id', 7)->orderBy('id');
+$rows = $read()->withCache('featured', ttl: 60, tags: ['catalog'])->get(['title']);
+$again = $read()->withCache()->get(['title']); // same projection, fresh models, zero SQL
+$fresh = $read()->clearCache()->get(['title']); // evict, reload and inherit tags
+$read()->forgetCache('get', [['title']]); // exact deletion without reloading
+Movie::forgetCache(tags: ['catalog', 'home']); // union of both groups
+```
+
+`withCache()` and `clearCache()` apply to the next terminal operation. `clearCache()` reloads only that query or page, even when other queries share its tags. Empty refresh tags inherit the existing tags; explicit refresh tags replace them. A `withCache()` hit adds tags. Use `Movie::forgetCache('featured', tags: ['catalog'])` to delete the named result only when it belongs to the group. Deleting a result also invalidates its other names.
+
+Supported reads: `first`, `firstOrFail`, `find`, `findMany`, `findOrFail`, `get`, `paginate` and `simplePaginate`. Install `hyperf/paginator` for pagination. A name aliases a single query, including its projection and page. Reusing a live name for a different query raises `QueryCacheKeyConflictException`. Passing both a name and tags to `forgetCache` removes only that named entry if any tag matches. The default TTL is 3600 seconds. `force: true` stores empty results. Hits never extend TTL.
+
+Use deterministic single-table MySQL queries. Transactions, locks, write reads, sticky routing, global scopes, eager loads, raw expressions and complex queries bypass caching. Supply a scope provider for tenant or session differences invisible in SQL. A nonempty scope allows request caching only; `null` bypasses all layers. **Writes never invalidate query snapshots automatically.** Refresh or delete affected queries after commit. Without an active scope or eligible store, reads go to the database and deletion returns `false`.
+
+### Optional shared query storage
+
+Register `Hyperf\ModelCache\Query\Store\Psr16QueryCacheStore` in the application container with a dedicated `Psr\SimpleCache\CacheInterface` instance. Use the registered service ID as `store`. For example, when registered under its class name, set the following `model_cache.query` options:
+
+```php
+'query' => [
+    'enabled' => true,
+    'store' => Hyperf\ModelCache\Query\Store\Psr16QueryCacheStore::class,
+    'mode' => 'basic',
+    'namespace' => 'example-production-v1',
+],
+```
+
+`basic` supports anonymous `withCache()`, `clearCache()` and exact Builder `forgetCache()` only. Names and tags raise `QueryCacheConfigurationException`, even on a request hit. Keep host clocks synchronized. Change namespace when changing environments, storage modes or data semantics. A concurrent older load can repopulate a basic store after deletion. Anonymous read failures fall back to one database load; unconfirmed refreshes and deletions raise cache exceptions. `context.enabled` may be disabled when a shared store is configured.
+
+The default `atomic` mode requires a service implementing [AtomicQueryCacheStore](src/Query/Store/AtomicQueryCacheStore.php). For [RedisQueryCacheStore](src/Query/Store/RedisQueryCacheStore.php), keep `model_cache.redis.enabled=true`, set `query.store` to the registered service ID and choose a unique application/environment `query.namespace`. Existing primary-key settings never select a query store implicitly.
+
+Construct the service with a callback that lends an exclusive native `Redis` or `RedisCluster` connection for each call. Adapt the pool methods below to your application. The pool must always target the same deployment and database. Do not share a socket between concurrent coroutines.
+
+```php
+use Hyperf\ModelCache\Query\Store\RedisQueryCacheStore;
+
+return new RedisQueryCacheStore(static function (Closure $operation) use ($pool) {
+    $client = $pool->borrow();
+    try {
+        return $operation($client);
+    } finally {
+        $pool->release($client);
+    }
+});
+```
+
+Use Redis 8+ with `noeviction`, no client key prefix, compression or serialization. Boot checks `INFO server` and `CONFIG GET maxmemory-policy` on every primary. Allow `EVAL` and the commands in [query.lua](src/Query/Store/query.lua). Recheck after topology or policy changes. Each scope uses one hash with independently expiring fields. A hot model can saturate a single shard. Test with representative traffic before rollout. A failover that loses acknowledged writes requires a new namespace.
+
+Stable Redis hits use one `EVAL`. Adding a name or tag to a hit requires two calls without contention: read the candidate, validate its encoding and query identity in PHP, then recheck its generation and merge the associations atomically. A rejected candidate gains no associations. A concurrent refresh can require a retry. Neither step extends the original expiry.
+
+### Query diagnostics
+
+`Hyperf\ModelCache\Query\QueryCacheManager::counters()` returns cumulative counts for the current worker. Compare deltas over the same interval. `request_hit` and `shared_hit` count snapshot reuse. `miss` counts ordinary cache misses, excluding explicit `refresh` attempts. `load` counts top-level database loads through a cache plan, including refreshes and fallbacks. One paginated load can execute two SQL statements. `request_wait` counts waits and `shared_wait` counts backoff steps. `expired` counts observed local expirations; shared stores may report an expired entry as missing. `empty_skipped`, `CapacityExceeded`, `bypass_*` and `no_active_scope` help explain skipped caching. These events can overlap.
+
+### Rollout and rollback
+
+1. Deploy the package with query caching disabled. Check custom builders, macros and model methods for conflicts with `withCache`, `clearCache` and `forgetCache`. With Hyperf's default `newModelBuilder()` factory, `Cacheable` returns a `QueryCacheBuilder` subclass even when disabled. A custom parent factory keeps its original instance and callbacks, even when it returns the standard Builder class. Check that it supports the query methods before using them.
+2. Choose a fresh namespace for each incompatible schema, cast, model, backend or snapshot format change. Drain old workers. Enable caching for explicit reads where stale data is acceptable. Measure the actual workload: a Redis hit can cost more than an indexed database read.
+3. To roll back, disable query caching, remove all calls to the new methods and drain workers before downgrading the package. Use a fresh namespace on restart. Old fields expire automatically. Primary-key cleanup does not remove query snapshots.
+
+Run `MODEL_CACHE_INTEGRATION=1 php bin/check-query-cost.php` only against idle, isolated test services. The benchmark seeds test rows, compares the results to native ORM reads and uses Redis `INFO commandstats` deltas. See the [local measurements and remaining release checks](docs/query-result-cache-sdd.md#208-p4-本地验收).
+
+## Primary-key writes and consistency
 
 Keep ConfigProvider's event listeners registered. Saves, deletes, batch `query(true)->update/delete`, increment/decrement, explicit `deleteCache()` and refresh/fresh invalidate request entries. A load started before invalidation cannot publish into the new request state or Redis. Raw SQL and writes from another process require explicit invalidation and are not observed automatically.
 

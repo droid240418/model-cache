@@ -13,17 +13,20 @@ declare(strict_types=1);
 namespace HyperfTest\ModelCache\Stub;
 
 use Carbon\Carbon;
+use HyperfTest\Database\Stubs\Model\Model;
+use Hyperf\Database\Model\Relations\MorphTo;
 use Hyperf\ModelCache\Cacheable;
 use Hyperf\ModelCache\CacheableInterface;
-use HyperfTest\Database\Stubs\Model\Model;
 
 /**
+ * 作为多态关联的图片端验证所有者解析。
  * @property int $id
  * @property string $url
  * @property int $imageable_id
  * @property string $imageable_type
  * @property Carbon $created_at
  * @property Carbon $updated_at
+ * @prompt 所有者类型决定关联表，不能仅凭数字主键复用。
  */
 class ImageModel extends Model implements CacheableInterface
 {
@@ -44,6 +47,11 @@ class ImageModel extends Model implements CacheableInterface
      */
     protected array $casts = ['id' => 'integer', 'imageable_id' => 'integer', 'created_at' => 'datetime', 'updated_at' => 'datetime'];
 
+    /**
+     * 按多态字段解析图片所属模型。
+     * @return MorphTo 图片的所有者
+     * @prompt 所有者类型决定关联表，不能仅凭数字主键复用。
+     */
     public function imageable()
     {
         return $this->morphTo();

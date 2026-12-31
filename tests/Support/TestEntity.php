@@ -8,7 +8,11 @@ use Hyperf\DbConnection\Model\Model;
 use Hyperf\ModelCache\Cacheable;
 use Hyperf\ModelCache\CacheableInterface;
 
-/** @phpstan-consistent-constructor */
+/**
+ * 将隔离表接入模型主键与查询缓存测试。
+ * @phpstan-consistent-constructor
+ * @prompt 保持表结构与 Fixture 一致，避免时间戳干扰查询统计。
+ */
 class TestEntity extends Model implements CacheableInterface
 {
     use Cacheable;

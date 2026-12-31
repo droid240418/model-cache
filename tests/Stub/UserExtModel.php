@@ -18,6 +18,7 @@ use Hyperf\ModelCache\Cacheable;
 use Hyperf\ModelCache\CacheableInterface;
 
 /**
+ * 为用户模型增加扩展字段测试，验证属性转换。
  * @property int $id
  * @property int $count
  * @property float $float_num
@@ -25,6 +26,7 @@ use Hyperf\ModelCache\CacheableInterface;
  * @property string $json
  * @property Carbon $created_at
  * @property Carbon $updated_at
+ * @prompt 原始 JSON 与访问器结果必须分别检查。
  */
 class UserExtModel extends Model implements CacheableInterface
 {

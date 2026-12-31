@@ -51,10 +51,12 @@
         }
     },
     "require-dev": {
+        "ext-pdo_sqlite": "*",
         "hyperf/config": "~3.2.0",
         "hyperf/event": "~3.2.0",
-        "hyperf/redis": "~3.2.0",
         "hyperf/framework": "~3.2.0",
+        "hyperf/paginator": "~3.2.0",
+        "hyperf/redis": "~3.2.0",
         "mockery/mockery": "^1.6",
         "phpunit/phpunit": "^10.5 || ^11.5",
         "phpstan/phpstan": "^2.0",
