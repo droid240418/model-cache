@@ -2,6 +2,21 @@
 set -eu
 # Dedicated disposable test container, one network namespace so loopback announcements work on macOS too.
 docker run --detach --name model-cache-test-cluster --publish 127.0.0.1:16380-16382:16380-16382 "${MC_TEST_REDIS_IMAGE:-redis:8}" sh -c 'for port in 16380 16381 16382; do mkdir -p /tmp/redis-$port; redis-server --port $port --bind 0.0.0.0 --protected-mode no --cluster-enabled yes --cluster-config-file /tmp/redis-$port/nodes.conf --cluster-node-timeout 5000 --cluster-announce-ip 127.0.0.1 --cluster-announce-port $port --cluster-announce-bus-port $((port + 10000)) --daemonize yes; done; exec sleep infinity'
+# 容器启动后 Redis 仍在逐个监听端口。建群会修改节点状态，只重试无副作用的探测。
+for port in 16380 16381 16382; do
+    for attempt in $(seq 1 50); do
+        # 启动期间连接可能被拒绝，只有明确收到 PONG 才能检查下一节点。
+        if [ "$(docker exec model-cache-test-cluster redis-cli -p "$port" ping 2>/dev/null)" = PONG ]; then
+            break
+        fi
+        # 超时后指出未就绪端口，禁止用不完整的节点集合建群。
+        if [ "$attempt" -eq 50 ]; then
+            echo "Redis at port $port did not respond to PING" >&2
+            exit 1
+        fi
+        sleep 0.2
+    done
+done
 docker exec model-cache-test-cluster redis-cli --cluster create 127.0.0.1:16380 127.0.0.1:16381 127.0.0.1:16382 --cluster-replicas 0 --cluster-yes
 # Slot assignment can finish before gossip has enabled writes on every master.
 for attempt in $(seq 1 150); do
