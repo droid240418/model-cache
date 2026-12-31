@@ -355,6 +355,8 @@ final class RuntimeTest extends TestCase
     /**
      * 验证完整 Hash 替换消除旧列并保持空值和寿命。
      * @return void
+     * @throws NotFoundExceptionInterface 测试容器缺少快照处理器依赖
+     * @throws ContainerExceptionInterface 构造快照处理器失败
      * @prompt 第二次写入省略一个旧字段，核对 Hash 中没有残留且显式 null 与期限仍保留。
      */
     public function testHashReplacementRemovesOldFieldsAndPreservesNullAndTtl(): void

@@ -45,6 +45,19 @@ jobs:
           ini-values: swoole.use_shortname=Off
           tools: composer:v2
           coverage: none
+      - name: Audit checked-in lock and verify distribution files
+        # 更新依赖前检查仓库锁文件；归档内容与数据库无关，只需在一个组合中验证。
+        if: matrix.php == '8.5' && matrix.mysql == '9.7'
+        run: |
+          composer validate --strict
+          composer audit --locked --no-plugins --no-scripts
+          package=$(mktemp -d)
+          trap 'rm -rf "$package"' EXIT
+          # Git 归档遵循 export-ignore，逐目录比对能发现遗漏的 Lua 或发布配置。
+          git archive HEAD | tar -xf - -C "$package"
+          for path in src publish composer.json LICENSE README.md; do
+            diff -r "$path" "$package/$path"
+          done
       - name: Resolve test tools for this PHP version
         run: composer update --no-interaction --prefer-dist --no-progress --no-plugins --no-scripts
       - run: composer validate --strict

@@ -93,6 +93,8 @@ Supported reads: `first`, `firstOrFail`, `find`, `findMany`, `findOrFail`, `get`
 
 Use deterministic single-table MySQL queries. Transactions, locks, write reads, sticky routing, global scopes, eager loads, raw expressions and complex queries bypass caching. Supply a scope provider for tenant or session differences invisible in SQL. A nonempty scope allows request caching only; `null` bypasses all layers. **Writes never invalidate query snapshots automatically.** Refresh or delete affected queries after commit. Without an active scope or eligible store, reads go to the database and deletion returns `false`.
 
+Snapshot v2 preserves arrays and `stdClass` rows for custom `hydrate()` methods. Other row classes and non-scalar field values (except `null`) skip caching for the entire result. Keep the fetch mode stable within a cache scope. Version 2 uses a separate scope from v1, including names and tags. Drain v1 workers before relying on v2 invalidation; existing v1 entries expire independently.
+
 ### Optional shared query storage
 
 Register `Hyperf\ModelCache\Query\Store\Psr16QueryCacheStore` in the application container with a dedicated `Psr\SimpleCache\CacheInterface` instance. Use the registered service ID as `store`. For example, when registered under its class name, set the following `model_cache.query` options:
@@ -181,5 +183,7 @@ composer test
 Create `model_cache_test` before running; tests create and modify only its fixture tables. For local credentials in a private env file, `MODEL_CACHE_TEST_CONFIG=/absolute/private/file.env` reads only `MYSQL_ROOT_PASSWORD` without printing it. `bin/start-cluster.sh` creates a dedicated three-master Cluster container. `python3 bin/check-server.py` runs real two-worker HTTP checks in SWOOLE_BASE and SWOOLE_PROCESS; it inherits the same isolated test environment and shuts down its temporary servers. Do not run this test setup on production.
 
 CI resolves development tools separately for PHP 8.2/8.3/8.4/8.5 × MySQL 8.4/9.7 and runs unit, upstream, real MySQL/Redis/Cluster tests, static analysis and both Swoole modes. The checked-in lock records the local PHP 8.5 development resolution; lower-PHP CI uses `composer update` to choose compatible PHPUnit rather than ignoring platform requirements. Version-matrix claims should be based on completed CI, not just this workflow definition.
+
+Before dependency resolution, the PHP 8.5 / MySQL 9.7 job validates and audits the checked-in lock and compares `git archive HEAD` with the checkout for `src`, `publish`, `composer.json`, `LICENSE` and `README.md`. Run `composer audit --locked` against the consuming application's own lock as well. Composer resolves library dependencies using the application's constraints.
 
 No release or Packagist publication is automatic. The inherited upstream auto-close-PR workflow was removed. Fork tags only validate metadata; package distribution uses reviewed Composer VCS commits/tags. Runtime cache switches and class registration can be disabled independently of Schema integration.

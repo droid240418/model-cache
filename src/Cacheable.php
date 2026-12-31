@@ -264,6 +264,7 @@ trait Cacheable
      * Create a new Model query builder for the model.
      * @param QueryBuilder $query 模型当前连接创建的底层查询
      * @return Builder 批量写、查询缓存或模型自定义构造器，模型由上层 newModelQuery 再绑定
+     * @throws Throwable 应用父类的构造器工厂初始化失败
      * @prompt 应用父类可能在标准 Builder 上安装 onDelete。按工厂来源选择路径，用真实匹配行验证回调未丢失。
      */
     public function newModelBuilder($query): Builder
@@ -294,6 +295,7 @@ trait Cacheable
      * @throws QueryCacheException 配置不兼容或无法确认删除
      * @throws NotFoundExceptionInterface 容器缺少所需的服务定义
      * @throws ContainerExceptionInterface 容器无法构建已注册的服务
+     * @throws Throwable 模型初始化、连接解析或自定义作用域失败
      * @prompt 禁止空目标演变为整个隔离范围的删除。
      */
     public static function forgetCache(?string $key = null, array $tags = []): bool
@@ -320,6 +322,7 @@ trait Cacheable
      * 按批量写入标志建立模型查询。
      * @param bool $cache 为真时启用批量写入主键失效逻辑
      * @return Builder<static> 已绑定模型及其全局作用域的构造器
+     * @throws Throwable 连接解析、父类工厂或全局作用域注册失败
      * @prompt 调用者沿用 query(true) 选择批量写入失效；普通查询不能继承上次写入标志。
      */
     public function newQuery(bool $cache = false): Builder
@@ -332,6 +335,7 @@ trait Cacheable
      * 按批量写入标志建立模型查询。
      * @param bool $cache 为真时启用批量写入主键失效逻辑
      * @return Builder<static> 已绑定模型及其全局作用域的构造器
+     * @throws Throwable 模型启动或实例查询构造失败
      * @prompt 调用者沿用 query(true) 选择批量写入失效；普通查询不能继承上次写入标志。
      */
     public static function query(bool $cache = false): Builder

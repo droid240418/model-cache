@@ -144,6 +144,8 @@ final class QueryPrototypeTest extends TestCase
         yield ['paginate', [2, ['*'], 'p', 1], [1, 2]];
         // 简单分页先水合第三行再裁剪，事件序列比第一页实际展示的行数多一。
         yield ['simplePaginate', [2, ['*'], 'p', 1], [1, 2, 3]];
+        // 简单分页将单列字符串交给 get，精确删除也必须接受相同位置参数。
+        yield ['simplePaginate', [2, 'id', 'p', 1], [1, 2, 3]];
         yield ['simplePaginate', [3, ['*'], 'p', 1], [1, 2, 3]];
         yield ['simplePaginate', [2, ['*'], 'p', 3], []];
     }
@@ -152,6 +154,7 @@ final class QueryPrototypeTest extends TestCase
      * 取得生产路径的构造器。
      * @param bool $batch 是否启用批量写主键失效
      * @return QueryCacheBuilder 当前模型的新查询
+     * @throws Throwable 测试模型启动或查询构造失败
      * @prompt 同时验证返回值、事件序列与执行成本，防止伪命中。
      */
     private function query(bool $batch = false): QueryCacheBuilder
@@ -549,6 +552,8 @@ final class QueryPrototypeTest extends TestCase
                 fn () => $q->withCache(tags: [' '])->get(),
                 fn () => QueryPlan::validateOptions(null, null, [1]),
                 fn () => $q->forgetCache('first', [null]),
+                // 完整分页的原生签名仍要求数组，不能跟随简单分页放宽。
+                fn () => $q->forgetCache('paginate', [2, 'id', 'p', 1]),
                 fn () => $q->forgetCache('delete'),
                 fn () => TestEntity::forgetCache(),
             ] as $call) {
@@ -801,6 +806,12 @@ final class QueryPrototypeTest extends TestCase
         // 以完整分页的两条 SQL 为基准，其他入口不应产生额外计数查询。
         self::assertCount($method === 'paginate' ? 2 : 1, $this->db->getQueryLog());
         foreach ($cold->snapshot['rows'] as $row) {
+            // 单列投影没有事件使用的 name，不能为了验证事件而向原始行补列。
+            if (($args[1] ?? null) === 'id') {
+                // 核对完整键列表，确保探测行也只保留所选主键。
+                self::assertSame(['id'], array_keys($row));
+                continue;
+            }
             self::assertStringNotContainsString(':', $row['name']);
         }
         $this->marker = 'hot';
@@ -1128,6 +1139,7 @@ final class QueryPrototypeTest extends TestCase
      * 选择使用单槽探针的链式查询。
      * @param bool $batch 是否走批量写入口
      * @return ChainProbe|BatchProbe 可观察选项消费的构造器
+     * @throws Throwable 模型启动或探针工厂初始化失败
      * @prompt 同时验证返回值、事件序列与执行成本，防止伪命中。
      */
     private function chain(bool $batch = false): ChainProbe|BatchProbe
@@ -1236,6 +1248,8 @@ final class QueryPrototypeTest extends TestCase
     /**
      * 对照读穿和刷新对不支持终结方法的处理。
      * @return void
+     * @throws QueryException 原生标量或分批读取失败
+     * @throws Throwable 探针工厂、模型水合或终结回调失败
      * @prompt 复核用例时注意：即使底层通过模型读取实现标量或分块操作，也不得读取或清空探针槽。
      */
     public function testChainBypassesNestedAndScalarTerminals(): void
@@ -1515,6 +1529,7 @@ final class QueryPrototypeTest extends TestCase
      * 写入终结读取策略，保留手动管理的查询槽。
      * @return void
      * @throws Exception 测试数据库无法切换事务状态
+     * @throws Throwable 探针初始化或模型写入事件失败
      * @prompt 复核用例时注意：同时覆盖直接写入与先读后写，后者的内部读取也不能触发刷新。
      */
     public function testWritesConsumeOptionsAndLeaveSlotAlone(): void
@@ -1550,6 +1565,7 @@ final class QueryPrototypeTest extends TestCase
      * 验证预加载、表达式和事务下两种策略均绕过缓存。
      * @return void
      * @throws Exception 测试数据库无法切换事务状态
+     * @throws Throwable 探针初始化、关系装配或水合事件失败
      * @prompt 复核用例时注意：关系装配和事务可见性需要由本次 ORM 调用决定，不能沿用预置行集。
      */
     public function testEagerLoadsExpressionsAndTransactionsBypassBothModes(): void

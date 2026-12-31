@@ -209,6 +209,8 @@ Article::query()->where('category_id', $categoryId)->orderByDesc('id')
 
 `method` 仅允许第 4 节支持的公开读方法，`arguments` 按原生位置参数和默认值解析，禁止动态执行任意方法。分页维护应显式传页码。按 Key 或指纹删除都使对应 `F` 及当前请求内的副本失效，不影响同标签的其他查询。静态入口无 Key 且无标签时抛 `InvalidArgumentException`，禁止隐式清空。
 
+投影参数与 Hyperf 3.2 的读取入口一致：`simplePaginate` 可传单列字符串，例如 `forgetCache('simplePaginate', [2, 'id', 'p', 1])`；`paginate` 要求列数组。见 [QueryPlan::validateTarget](../src/Query/QueryPlan.php) 和 [QueryPrototypeTest::testRequestCacheMatchesNative](../tests/Unit/QueryPrototypeTest.php)。
+
 同时传 Key 和标签时，先按 Key 定位单条，再检查它是否属于任一指定标签。匹配时只删除该条，禁止轮换整组标签版本；不匹配时返回 `false`，保留该条。Builder 传标签时同样只过滤目标指纹。
 
 已确认删除返回 `true`。精确删除的目标原本不存在时，无标签条件返回 `true`，带标签条件返回 `false`。无可用层、事务中或不合格查询返回 `false`；参数非法抛 `InvalidArgumentException`，后端失败或结果未知抛缓存异常。重复删除幂等，不清理主键缓存，不触发重新加载。
@@ -305,6 +307,8 @@ PSR-16 没有标准剩余 TTL 或条件写接口。适配器写入带绝对到�
 ## 11. 发布与回滚
 
 先在独立库验证，再由消费方选择可容忍陈旧的单表读取试用。原有主键缓存无需迁移。发布前区分环境与应用前缀；改变列定义、`SELECT *` 字段集合、cast、模型语义或编码格式时切换查询命名空间并排空旧 Worker，防止复用旧结构。旧结果和短期令牌应有有限 TTL。
+
+[QuerySnapshot](../src/Query/QuerySnapshot.php) v2 逐行保存布尔对象标记与有序字段，`replay()` 恢复数组或新建 `stdClass`，其他行类型放弃整批缓存。同一范围内取行模式应保持稳定；执行 SQL 时才触发的 `StatementPrepared` 事件不会在命中时重新运行。[QueryPlan::context](../src/Query/QueryPlan.php) 使用 `QuerySnapshot::VERSION` 隔离范围，旧版名称、标签与快照不会被新版复用或删除。回归见 [QueryStoreTest](../tests/Unit/QueryStoreTest.php) 的 `testAssociativeHydrationAcrossRequests` 和 `testMixedRowReplayIsolation`。
 
 回滚时关闭查询开关并移除业务调用，然后才可回到不含新方法的包版本。恢复时使用新命名空间或确认历史条目均已过期。禁止清空共享 Redis，禁止假设现有主键按表清理工具会处理 `mcq:`。不自动修改任何消费者的 Composer 锁文件、数据库或生产配置。
 
@@ -429,6 +433,8 @@ interface AtomicQueryCacheStore
 ### 15.1 Redis 与 Cluster 落地约束
 
 P3 采用 Redis 8+ 的 Hash 字段到期能力。[脚本](../src/Query/Store/query.lua) 只访问显式传入的 `KEYS[1]`，在同一范围内读取 `m:` 元数据、`d:` 载荷、`a:` 名称和 `t:` 标签字段。所有权、绑定标识、身份及已有标签版本在一次 `EVAL` 内复核，无需客户端预读候选键。`HSETEX PXAT` 一次提交整组字段，期限取 Redis `TIME`；命中补登记沿用原截止时间。刷新预留以空载荷和新令牌替换旧值，发布时结束加载状态。到期字段消失后无法单独证明超时，按 §15.3 返回可确认的结果或 `Superseded`。
+
+截止毫秒内 `HGET` 仍可能读到剩余寿命为零的字段。`read()` 仅在元数据与载荷的 `HPEXPIRETIME` 均等于当前毫秒时将这种记录视为过期；`binding()` 对反向关联不符的名称也要求其物理期限恰好到达。其余断链仍报告存储错误。单机与集群回归见 [testLeaseDeadlineReacquisition](../tests/Integration/RedisQueryStoreTest.php)。
 
 标签版本与成员同次写入，仅在需要时延长。组删除通过 `HDEL` 移除指定版本，下次登记创建新随机版本。旧代次清理时逐个比对名称的绑定标识，保留已转移的名称。单范围 Hash 使热点和大键风险集中，容量评估需覆盖字段数、内存及迁槽成本。
 
@@ -695,7 +701,7 @@ P3 采用 Redis 8+ 的 Hash 字段到期能力。[脚本](../src/Query/Store/que
 
 #### 发布前待验收
 
-核对 [CI 矩阵](../.github/workflows/ci.yml) 中 PHP 8.2–8.5 与 MySQL 8.4/9.7 的实际运行结果；在消费方验证默认关闭、按查询启用和回滚。目标环境仍需覆盖热点负载、连接池争用、大键迁槽、提交后网络丢失响应和主从切换。三主无副本测试无法证明故障切换期间的一致性。
+本地矩阵与独立安装结果见 §20.12。发布前仍需核对目标提交的 [CI 矩阵](../.github/workflows/ci.yml)，在消费方验证默认关闭、按查询启用和回滚。目标环境仍需覆盖热点负载、连接池争用、大键迁槽、提交后网络丢失响应和主从切换。三主无副本测试无法证明故障切换期间的一致性。
 
 ### 20.11 P6 独立审查整改
 
@@ -704,3 +710,18 @@ P3 采用 Redis 8+ 的 Hash 字段到期能力。[脚本](../src/Query/Store/que
 - [QueryCacheState::shared](../src/Context/QueryCacheState.php) 在原子刷新遇到在途加载时，等后端确认新许可再切换占位。明确拒绝保留原发布权，结果未知撤销可疑本地副本。决议期间后续读取等待；旧调用者即使先收到发布响应，其结果也不能直接交给等待者。
 - [进程内指标口径](../README.md#query-diagnostics) 区分两层命中、未命中、回源、刷新、等待、过期、跳过及绕过原因。按事件统计，禁止用回源次数直接推算 SQL 条数。
 - [QueryStoreTest](../tests/Unit/QueryStoreTest.php) 新增 5 项回归。前 4 项修复前均失败；另用内存适配器屏障验证预留成功和响应丢失。PHP 8.5.13、MySQL 9.7.4、Redis 8.10.3 单机与三主 Cluster 完整套件 175 项、2330 个断言，174 项通过，既有 `RedisStringHandlerTest::testDefaultValue` 跳过。单测 98 项全部通过；无 Redis 扩展时 94 项通过、4 项专属测试跳过。双 Worker BASE、PROCESS 均通过。模拟响应丢失不能替代真实网络故障验收，§20.10 发布前待验收项保留。
+
+### 20.12 P10 独立发布验收
+
+以 `1b258bf` 加 P9 修改的跟踪文件为候选，分别在独立目录解析开发依赖。PHP 8.2–8.4 使用 Linux arm64 容器和本地 Composer 元数据缓存，8.5 使用 macOS 宿主机。均未忽略平台要求。共享存储为 Redis 8.10.5 单机和三主 Cluster。
+
+| PHP / Swoole | MySQL 8.4.13 | MySQL 9.7.4 |
+| --- | --- | --- |
+| 8.2.35 / 6.2.7 | 通过 | 通过 |
+| 8.3.36 / 6.2.7 | 通过 | 通过 |
+| 8.4.28 / 6.2.7 | 通过 | 通过 |
+| 8.5.13 / 6.2.5 | 通过 | 通过 |
+
+- 各组使用 Hyperf Database 3.2.9、PHPUnit 11.5.58，183 项中 182 项通过、2447 个断言，`RedisStringHandlerTest::testDefaultValue` 因处理器未实现默认值接口跳过。各组 [BASE 与 PROCESS 双 Worker](../bin/check-server.py) 均通过。四个 PHP 版本的 PHPStan 2.4.1 和平台依赖检查均通过。
+- [开发锁文件](../composer.lock) 原有 3 个包涉及 14 条公告。仅升级 `nesbot/carbon` 3.17.0、`symfony/http-foundation` 7.4.28、`vlucas/phpdotenv` 5.8.1，当次 `composer audit --locked` 无公告。PHP 8.5.13 从空目录按新锁安装，保留 Hyperf Database 3.2.5、PHPUnit 11.5.57 和 PHPStan 2.3.5，两种 MySQL 的完整套件结果同上。消费方需单独审计自己的锁文件。
+- 空白 Composer 项目使用本地 ZIP 仓库，从 `1b258bf` 升级至候选包，降级后验证 v1 编解码，再次升级验证 v2。检查自动发现的监听器、两个配置源、查询默认关闭及未配置共享存储。补装 `hyperf/config` 后，在无 `ext-redis`、`hyperf/redis`、`hyperf/paginator` 的进程中，用 SQLite 内存夹具和 MySQL 连接类验证请求缓存：关闭、开启、再关闭，每次同一请求读取两次，SQL 次数分别为 2、1、2。该验证不覆盖消费方常驻进程滚动升级，仍须按 §11 及 [升级说明](../README.md#rollout-and-rollback) 隔离旧范围并排空旧 Worker。

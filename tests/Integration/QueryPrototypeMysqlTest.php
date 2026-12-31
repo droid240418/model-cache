@@ -44,6 +44,8 @@ final class QueryPrototypeMysqlTest extends TestCase
     /**
      * 带锁和联合查询在两种显式模式下都必须执行数据库读取。
      * @return void
+     * @throws QueryException 加锁读取或联合查询失败
+     * @throws Throwable 探针工厂初始化或水合事件失败
      * @prompt 复核用例时注意：预填数据库中不存在的行；误复放会返回一行，误刷新会改变清理计数。
      */
     public function testLockedAndUnionReadsAlwaysUseMysql(): void
@@ -141,6 +143,7 @@ final class QueryPrototypeMysqlTest extends TestCase
      * 验证透传写入消费一次性选项且不清理查询快照。
      * @return void
      * @throws Exception 测试数据库无法切换事务状态
+     * @throws Throwable 探针工厂初始化或查询分派失败
      * @prompt 复核用例时注意：每轮回滚，保证两种模式从相同数据库状态开始。
      */
     public function testUpsertDoesNotReadOrClearSnapshots(): void

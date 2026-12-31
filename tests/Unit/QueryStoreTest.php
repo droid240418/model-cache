@@ -12,6 +12,7 @@ use Hyperf\Context\ApplicationContext;
 use Hyperf\Contract\ConfigInterface;
 use Hyperf\Database\ConnectionResolver;
 use Hyperf\Database\ConnectionResolverInterface;
+use Hyperf\Database\Events\StatementPrepared;
 use Hyperf\Database\Exception\QueryException;
 use Hyperf\Database\Model\Builder as ModelBuilder;
 use Hyperf\Database\Model\Collection as ModelCollection;
@@ -35,9 +36,11 @@ use Hyperf\ModelCache\Exception\QueryCacheStorageException;
 use Hyperf\ModelCache\Listener\QueryCacheBootListener;
 use Hyperf\ModelCache\Query\QueryCacheBuilder;
 use Hyperf\ModelCache\Query\QueryCacheManager;
+use Hyperf\ModelCache\Query\QuerySnapshot;
 use Hyperf\ModelCache\Query\Store\Psr16QueryCacheStore;
 use Hyperf\ModelCache\Query\Store\PublishResult;
 use Hyperf\Paginator\ConfigProvider;
+use JsonException;
 use PDO;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerExceptionInterface;
@@ -126,6 +129,7 @@ final class QueryStoreTest extends TestCase
     /**
      * 从模型入口构造独立查询。
      * @return QueryCacheBuilder 未设置读取策略的构造器
+     * @throws Throwable 测试模型启动或查询构造失败
      * @prompt 对照后端调用序列，分别验证明确拒绝与结果未知。
      */
     private function query(): QueryCacheBuilder
@@ -160,6 +164,8 @@ final class QueryStoreTest extends TestCase
     /**
      * 开关两种状态都必须保留自定义工厂安装的删除策略。
      * @return void
+     * @throws QueryException 核对目标行时读取失败
+     * @throws Throwable 模型工厂、删除处理器或水合事件失败
      * @prompt 复核用例时注意：选择真实存在的行，独立核实回调返回值和数据库状态。
      */
     public function testParentFactoryPreservesDeleteHandler(): void
@@ -195,13 +201,14 @@ final class QueryStoreTest extends TestCase
     {
         $model = new /**
              * 在水合前修改字段，验证每次读取只转换一次。
-             * @prompt 对照后端调用序列，分别验证明确拒绝与结果未知。
+             * @prompt 原始对象与快照必须隔离，否则重复水合会累积模型后缀。
              */
             class extends TestEntity {
             /**
              * 修改原始行，检查复放是否重复应用了上一次的转换。
              * @param list<object> $items 水合前的行对象
              * @return ModelCollection 经模型定制的结果
+             * @throws Throwable 原生模型构造或水合事件失败
              * @prompt 在水合前修改字段，验证每次读取只转换一次。
              */
             public function hydrate(array $items)
@@ -229,6 +236,105 @@ final class QueryStoreTest extends TestCase
         }
         // 除原生对照外，跨请求访问只应回源一次。
         self::assertCount(2, $this->db->getQueryLog());
+    }
+
+    /**
+     * 验证自定义数组水合在请求内和共享命中时保持输入形态。
+     * @return void
+     * @throws Throwable 取行、模型水合、缓存访问或请求回调失败
+     * @prompt 连接事件可在数据库执行前切换为关联数组，复放不能强制转换为对象。
+     */
+    public function testAssociativeHydrationAcrossRequests(): void
+    {
+        $listeners = new ListenerProvider();
+        // 在框架设定默认取行方式后覆盖它，模拟应用对 PDO 的实际配置。
+        $listeners->on(StatementPrepared::class, static fn (StatementPrepared $event) => $event->statement->setFetchMode(PDO::FETCH_ASSOC));
+        // 连接事件独立于模型事件，必须在执行 SQL 的连接上安装。
+        $this->db->setEventDispatcher(new EventDispatcher($listeners));
+        // 使用依赖数组下标的模型，让错误的对象复放在转换时直接暴露。
+        $model = new /**
+             * 为关联数组取行定制模型转换。
+             * @prompt 只接受原始数组输入，避免兼容分支掩盖命中时的类型变化。
+             */
+            class extends TestEntity {
+            /**
+             * 在原生水合前按数组下标追加一次标记。
+             * @param list<array{name:string,id:int}> $items 本次读取的完整行
+             * @return ModelCollection 转换后的模型集合
+             * @throws Throwable 模型事件或构造器创建失败
+             * @prompt 重复使用已转换的数据会出现两个后缀，必须从原始字段开始。
+             */
+            public function hydrate(array $items)
+            {
+                // 此用例只查询实际存在的单行，按列名访问以区分数组和对象。
+                $items[0]['name'] .= ':array';
+                // 交给原生构造器完成模型初始化，避免递归进入模型钩子。
+                return $this->newQuery()->hydrate($items);
+            }
+        };
+        foreach ([1, 2] as $request) {
+            // 新请求必须重新解码共享载荷，避免只验证同一内存对象。
+            RequestScope::run(function () use ($model): void {
+                foreach ([1, 2] as $attempt) {
+                    $builder = $model->newQuery();
+                    self::assertInstanceOf(QueryCacheBuilder::class, $builder);
+                    // 第二次读取来自请求副本，首次转换不得污染它的原始数组。
+                    self::assertSame('two:array', $builder->withCache()->find(2)->getAttribute('name'));
+                }
+            });
+        }
+        // 四次水合只应取行一次，防止绕过缓存也通过类型断言。
+        self::assertCount(1, $this->db->getQueryLog());
+        // 首次发布经过提交后回调，第二个请求只获取共享值，两次本地命中均不访问存储。
+        self::assertSame(['acquire', 'publish', 'after_commit', 'acquire'], $this->store->calls);
+    }
+
+    /**
+     * 验证同批次不同形态的行在编码前后均能独立复放。
+     * @return void
+     * @throws JsonException 快照编码失败
+     * @throws QueryCacheSerializationException 编码后的内容不能按原身份复放
+     * @prompt 行类型须逐行保存，修改一次复放的对象与数组不能改变下一次输入。
+     */
+    public function testMixedRowReplayIsolation(): void
+    {
+        $snapshot = new QuerySnapshot();
+        // 数组同时包含数字键与二进制内容，对象包含空值，不能按首行统一还原。
+        $snapshot->capture([[0 => "\xff"], (object) ['field' => null]]);
+        // 本地副本与共享解码副本应给出相同的原始类型和独立的行数据。
+        foreach ([$snapshot, QuerySnapshot::decode($snapshot->encode('query'), 'query', false)] as $copy) {
+            [$array, $object] = $copy->replay();
+            self::assertIsArray($array);
+            self::assertInstanceOf(\stdClass::class, $object);
+            $array[0] = 'changed';
+            $object->field = 'changed';
+            [$nextArray, $nextObject] = $copy->replay();
+            self::assertSame(["\xff"], $nextArray);
+            self::assertNotSame($object, $nextObject);
+            self::assertEquals((object) ['field' => null], $nextObject);
+        }
+    }
+
+    /**
+     * 拒绝无法恢复类型的行以及伪造的行类型标记。
+     * @return void
+     * @throws JsonException 构造错误载荷失败
+     * @throws Throwable 异常断言遇到与协议无关的错误
+     * @prompt 自定义对象不能静默降为普通对象，载荷也不能指定需要实例化的类。
+     */
+    public function testUnsupportedRowAndInvalidRowMarker(): void
+    {
+        $snapshot = new QuerySnapshot();
+        // 混入自定义对象时整批放弃，不能只缓存第一行。
+        $snapshot->capture([['id' => 1], new \ArrayObject(['id' => 2])]);
+        self::assertFalse($snapshot->cacheable);
+        self::assertNull($snapshot->rows);
+        // 旧格式即使没有行也不能命中；新格式的对象标记必须是布尔值。
+        foreach ([[1, []], [QuerySnapshot::VERSION, [['object', []]]]] as [$version, $rows]) {
+            $data = json_encode([$version, 'query', null, $rows], JSON_THROW_ON_ERROR);
+            // 保持摘要和身份有效，确保拒绝来自版本或行结构检查。
+            $this->fails(QueryCacheSerializationException::class, fn () => QuerySnapshot::decode(hash('sha256', $data) . $data, 'query', false));
+        }
     }
 
     /**

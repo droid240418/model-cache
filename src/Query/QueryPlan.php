@@ -19,6 +19,7 @@ use Hyperf\ModelCache\Metadata\SafeScopeProvider;
 use Hyperf\Paginator\Paginator;
 use Psr\Container\ContainerExceptionInterface;
 use Psr\Container\NotFoundExceptionInterface;
+use Throwable;
 
 /**
  * 读取与精确删除共用同一编译过程，只生成查询身份，不执行数据查询。
@@ -150,13 +151,13 @@ final readonly class QueryPlan
             || $page ? 1 : 0;
         // 只有省略投影时才补全列，显式 null 应留给下方参数校验拒绝。
         $columns = array_key_exists($index, $args) ? $args[$index] : ['*'];
-        // 分页要求列数组与字符串页码名，非分页才接受单列字符串，避免删除目标与读取签名不一致。
+        // 简单分页将投影交给 get，只有完整分页的原生签名强制要求列数组。
         if (
             // 数组投影适用于全部入口，其他形态才需要额外判断。
             (! is_array($columns)
-                // 分页签名要求列列表，单个字符串也不接受。
-                && ($page
-                    // 非分页还允许单列字符串，其他类型不能还原投影。
+                // 完整分页不能用单列字符串发起读取，精确删除也拒绝这种目标。
+                && ($method === 'paginate'
+                    // 其他入口还允许单列字符串，其他类型不能还原投影。
                     || ! is_string($columns)))
             // 只有分页把第三个位置解释为页名。
             || ($page
@@ -188,6 +189,7 @@ final readonly class QueryPlan
      * @return array{QueryCacheManager,string,QueryConfig}|null 协调器、范围摘要和配置，无可用层时为空
      * @throws QueryCacheConfigurationException 已启用的配置或存储不兼容
      * @throws ContainerExceptionInterface 容器无法解析配置或作用域提供者
+     * @throws Throwable 自定义作用域或模型连接解析失败时保留原异常
      * @throws NotFoundExceptionInterface 容器缺少所需的服务定义
      * @prompt SQL 不能表达全部租户和读写路由状态；对事务、sticky 和未授权范围采用保守绕过。
      */
@@ -269,7 +271,7 @@ final readonly class QueryPlan
             return null;
         }
         // 把部署、模型和读路由共同纳入隔离范围，缺省路由字段使用稳定的空值占位。
-        $identity = ['mcq:1', $config['namespace'], $config['mode'], $config['store'], $model::class, $model->getTable(), $scope, $name,
+        $identity = ['mcq:' . QuerySnapshot::VERSION, $config['namespace'], $config['mode'], $config['store'], $model::class, $model->getTable(), $scope, $name,
             $db['driver'], $db['database'], $db['prefix'] ?? '', $db['host'] ?? '', $db['port'] ?? '', $db['read'] ?? []];
         // 按固定字段顺序序列化再取摘要，使存储键无需暴露连接详情。
         return [new QueryCacheManager($local, $store, $config), hash('sha256', serialize($identity)), $config];
@@ -283,6 +285,7 @@ final readonly class QueryPlan
      * @return self|null 可复放的查询计划，无法可靠模拟原生行为时为空
      * @throws QueryCacheConfigurationException 存储或配置无效
      * @throws ContainerExceptionInterface 无法解析隔离范围依赖
+     * @throws Throwable 自定义作用域、页码解析器或连接编译查询失败
      * @throws NotFoundExceptionInterface 容器缺少所需的服务定义
      * @prompt 自动定位依赖最终 SQL 和绑定，克隆后再追加终结条件，核对投影、批量主键与分页探测行。
      */

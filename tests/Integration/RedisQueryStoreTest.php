@@ -121,6 +121,7 @@ final class RedisQueryStoreTest extends TestCase
     /**
      * 从模型公开入口取得新构造器，防止复用上次终结操作留下的限制。
      * @return QueryCacheBuilder 使用生产缓存路径的构造器
+     * @throws Throwable 测试模型启动或数据库连接解析失败
      * @prompt 使用屏障控制提交次序，核对令牌、名称和标签的最终归属。
      */
     private function query(): QueryCacheBuilder
@@ -800,6 +801,38 @@ final class RedisQueryStoreTest extends TestCase
         } finally {
             $pdo->exec('DELETE FROM mc_entities WHERE id=78127');
         }
+    }
+
+    /**
+     * 在字段截止毫秒附近反复申请同名许可，验证过期占位不会被判为损坏。
+     * @param bool $cluster 是否使用三主集群
+     * @return void
+     * @throws QueryCacheException 获取、发布或释放许可失败
+     * @throws RedisClusterException 集群客户端连接或命令执行失败
+     * @throws RandomException 无法生成加载令牌
+     * @prompt Redis 可能在剩余寿命为零时仍返回字段，连续申请覆盖忙等待和到期后重建。
+     */
+    #[DataProvider('servers')]
+    public function testLeaseDeadlineReacquisition(bool $cluster): void
+    {
+        // 同一连接连续访问同一槽，避免建立连接的时间跨过整个租期。
+        $store = $this->store($this->client($cluster));
+        $target = $this->target('boundary', 'owner');
+        $old = $store->acquire($target, false, 1)->permit;
+        self::assertNotNull($old);
+        // 有限次竞争，不依赖客户端与 Redis 的时钟同步，也不要求某次必定处于忙状态。
+        for ($attempt = 0; $attempt < 128; ++$attempt) {
+            $store->acquire($target, false, 1);
+        }
+        // 等最后一次短预留失效，再建立可用于核对迟到发布的稳定许可。
+        usleep(10000);
+        $next = $store->acquire($target, false, 3000)->permit;
+        self::assertNotNull($next);
+        // 旧名称已经重新登记，旧发布和随后释放都不能影响新占位。
+        self::assertSame(PublishResult::BindingChanged, $store->publish($old, 'late', 10));
+        $store->release($old);
+        // 新持有者仍有发布权，验证没有被旧任务误删。
+        self::assertSame(PublishResult::Published, $store->publish($next, 'current', 10));
     }
 
     /**

@@ -6,15 +6,20 @@ namespace Hyperf\ModelCache\Query;
 
 use Hyperf\ModelCache\Exception\QueryCacheSerializationException;
 use JsonException;
+use stdClass;
 
 /**
  * 保存首次水合前的字段值，不保存模型实例、事件修改或分页器中的请求信息。
  * @internal
- * @phpstan-type SnapshotRow array<array-key,scalar|null>
+ * @phpstan-type Attributes array<array-key,scalar|null>
+ * @phpstan-type SnapshotRow array{bool,Attributes}
  * @prompt 模型事件会修改属性，不能反向序列化水合后的模型；验证二进制与空值。
  */
 final class QuerySnapshot
 {
+    /** 载荷与范围共用版本，旧格式无法区分关联数组与普通对象。 */
+    public const VERSION = 2;
+
     /** @var list<SnapshotRow>|null null 表示未捕获，空列表表示已确认没有记录 */
     public ?array $rows = null;
 
@@ -26,7 +31,7 @@ final class QuerySnapshot
 
     /**
      * 在模型事件运行前复制原始行，允许不含主键的局部投影。
-     * @param array<array-key,object|array> $rows 数据库返回的行，按原始顺序保存
+     * @param array<array-key,mixed> $rows 数据库返回的行，按原始顺序保存
      * @return void
      * @prompt retrieved 事件可能同步修改原始值，务必在首次水合之前复制所有行；任一字段无法还原则放弃整份。
      */
@@ -34,6 +39,18 @@ final class QuerySnapshot
     {
         $result = [];
         foreach ($rows as $row) {
+            // 自定义取行方式可能返回标量或带行为的实例，不能用普通属性表替代。
+            if (
+                // 数组可以保留列名与数字下标，无需实例化对象。
+                ! is_array($row)
+                // 仅允许原生普通对象，子类也可能有自定义水合约束。
+                && (! is_object($row)
+                    // 确认是对象后才能检查具体类，避免把类名写进共享协议。
+                    || $row::class !== stdClass::class)
+            ) {
+                $this->cacheable = false;
+                return;
+            }
             $attributes = (array) $row;
             foreach ($attributes as $value) {
                 // 资源或对象无法按标量协议还原，放弃整批回填，避免命中截断的行集。
@@ -47,9 +64,26 @@ final class QuerySnapshot
                     return;
                 }
             }
-            $result[] = $attributes;
+            // 首槽只记录是否需要重建普通对象，第二槽保存水合前的字段副本。
+            $result[] = [is_object($row), $attributes];
         }
         $this->rows = $result;
+    }
+
+    /**
+     * 为本次模型水合恢复数据库原始取行类型。
+     * @return list<Attributes|stdClass> 可由模型独立修改的行集
+     * @prompt 每次重新创建对象，数组按值交付，防止水合事件污染后续命中。
+     */
+    public function replay(): array
+    {
+        $rows = [];
+        // 只有已捕获的快照进入复放；没有行时无需构造占位模型。
+        foreach ($this->rows ?? [] as [$object, $attributes]) {
+            // 仅对象行重新实例化，数组行保留自定义水合需要的下标访问方式。
+            $rows[] = $object ? (object) $attributes : $attributes;
+        }
+        return $rows;
     }
 
     /**
@@ -63,7 +97,7 @@ final class QuerySnapshot
     {
         $rows = [];
         // 没有可遍历行时仍编码空列表，分页总数单独保留以区分越界空页。
-        foreach ($this->rows ?? [] as $row) {
+        foreach ($this->rows ?? [] as [$object, $row]) {
             $fields = [];
             foreach ($row as $key => $value) {
                 // 列名和字段值分别编码，保证二进制列名也能穿过 JSON。
@@ -76,9 +110,10 @@ final class QuerySnapshot
                     default => $value,
                 }];
             }
-            $rows[] = $fields;
+            $rows[] = [$object, $fields];
         }
-        $data = json_encode([1, $verification, $this->total, $rows], JSON_THROW_ON_ERROR);
+        // 行类型与字段一并纳入内容校验，禁止复用没有类型标记的旧快照。
+        $data = json_encode([self::VERSION, $verification, $this->total, $rows], JSON_THROW_ON_ERROR);
         return hash('sha256', $data) . $data;
     }
 
@@ -108,7 +143,7 @@ final class QuerySnapshot
             // 四个槽位缺一不可，也不接受未知扩展字段。
             || count($decoded) !== 4
             // 拒绝按当前协议解释其他版本。
-            || $decoded[0] !== 1
+            || $decoded[0] !== self::VERSION
             // 核对完整查询身份，避免定位指纹相同时串读。
             || $decoded[1] !== $verification
             // 完整分页需要整数总数，其他入口必须保留空槽。
@@ -123,11 +158,21 @@ final class QuerySnapshot
         $snapshot = new self();
         $snapshot->total = $decoded[2];
         $snapshot->rows = [];
-        foreach ($decoded[3] as $fields) {
-            // 每行按有序字段对存储，接受对象会绕过列表结构和重复列校验。
-            if (! is_array($fields)) {
+        foreach ($decoded[3] as $record) {
+            // 行类型只能是二选一标记，绝不从共享载荷解析类名。
+            if (
+                // JSON 对象没有可依赖的位置契约。
+                ! is_array($record)
+                // 每行恰好包含类型和有序字段列表。
+                || count($record) !== 2
+                // 字符串和整数不能按真假值隐式解释为对象标记。
+                || ! is_bool($record[0])
+                // 空投影也要显式携带字段列表，不能跳过字段校验。
+                || ! is_array($record[1])
+            ) {
                 throw $invalid;
             }
+            [$object, $fields] = $record;
             $row = [];
             foreach ($fields as $field) {
                 // 按解码后的 PHP 数组键检查重复列，包括已经写入 null 的列，不能静默覆盖。
@@ -186,7 +231,7 @@ final class QuerySnapshot
                 }
                 $row[$key] = $value;
             }
-            $snapshot->rows[] = $row;
+            $snapshot->rows[] = [$object, $row];
         }
         return $snapshot;
     }

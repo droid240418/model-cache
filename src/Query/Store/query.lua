@@ -36,8 +36,8 @@ local function read(f)
     local m = cjson.decode(raw)
     -- 复用或接管前核对身份、期限和状态字段，拒绝把残缺记录解释为有效许可。
     assert(m.id == f
-        -- 到达截止时间后名称与标签不再具有约束力。
-        and m.untilMs > now
+        -- 早于当前毫秒的记录不应仍可读取；相等时还要核实字段实际期限。
+        and m.untilMs >= now
         -- 发布和释放都需用令牌区分加载者。
         and m.token
         -- 匿名记录也应带空映射，缺字段无法核对反向索引。
@@ -48,6 +48,15 @@ local function read(f)
         and type(m.loading) == 'boolean'
         -- 定位指纹之外还需独立的查询身份校验值。
         and m.verification, 'invalid metadata')
+    -- Redis 在截止毫秒仍可能返回零寿命字段，既不能复放，也不能允许旧令牌继续发布。
+    if m.untilMs == now then
+        local deadlines = redis.call('HPEXPIRETIME', key, 'FIELDS', 2, 'm:' .. f, 'd:' .. f)
+        -- 必须同时确认物理期限，避免把篡改的逻辑截止时间当作正常过期。
+        assert(deadlines[1] == now
+            -- 空占位与已发布载荷都应和元数据同时失效。
+            and deadlines[2] == now, 'invalid expiry')
+        return nil
+    end
     return m
 end
 
@@ -66,12 +75,16 @@ local function binding(n)
     -- 未登记名称可以分配，不向下读取不存在的指纹。
     if not ref then return nil end
     local m = read(string.sub(ref, 1, 32))
-    -- 校验反向关联和代次，避免仅凭同名旧索引承认错误的所有者。
-    assert(m
-        -- 名称必须也登记在指纹对应的元数据内。
-        and m.names[n]
-        -- 同一查询可能重新登记同名别名，还要比对代次。
-        and ref == m.id .. m.names[n], 'incomplete binding')
+    -- 截止毫秒内旧名称可能仍可读，而原指纹已经取得不含该名称的新许可。
+    if not m
+        -- 新一代可能只继承本次显式指定的名称。
+        or not m.names[n]
+        -- 同名绑定也必须核对代次，不能把旧索引指向新持有者。
+        or ref ~= m.id .. m.names[n] then
+        -- 只有恰好到期的索引允许按缺失处理，未到期的断链仍然拒绝写入。
+        assert(redis.call('HPEXPIRETIME', key, 'FIELDS', 1, 'a:' .. n)[1] == now, 'incomplete binding')
+        return nil
+    end
     -- 标签已经失效的条目不再享有名称独占权，即使物理字段尚未到期。
     if valid(m.tags) then return m end
 end
