@@ -31,6 +31,7 @@ use Random\RandomException;
 use Redis;
 use RedisCluster;
 use RedisClusterException;
+use RedisException;
 use Throwable;
 
 /**
@@ -968,18 +969,23 @@ final class RedisQueryStoreTest extends TestCase
      * @throws NotFoundExceptionInterface 测试容器缺少依赖项
      * @throws QueryException 执行测试查询失败
      * @throws Throwable 自定义作用域、模型水合或事件监听器失败时传播原异常
-     * @prompt 复核用例时注意：替换为未连接实例，避免客户端自动重连掩盖运行时故障。
+     * @prompt 连接关闭后在借出阶段报错，避免 phpredis 隐式连接默认端口掩盖故障。
      */
     public function testDisconnectAfterBoot(): void
     {
         $redis = Fixture::redis();
-        $store = new RedisQueryCacheStore(static function (Closure $call) use (&$redis) {
+        $store = new RedisQueryCacheStore(static function (Closure $call) use ($redis) {
+            // 只借出仍连接的实例，禁止执行命令时自动重连到本机 6379。
+            if (! $redis->isConnected()) {
+                throw new RedisException('Test connection closed');
+            }
             return $call($redis);
         });
         $store->verify();
-        // 替换为未连接实例，避免客户端自动重连掩盖运行时故障。
+        // 先用真实连接完成启动校验，再断开同一连接。
         $redis->close();
-        $redis = new Redis();
+        // 确认后续借用会进入故障分支，避免把正常的数据库缺行误判为降级成功。
+        self::assertFalse($redis->isConnected());
         $container = Fixture::container(['query' => ['enabled' => true, 'namespace' => $this->scope, 'store' => 'query.redis']]);
         $container->set('query.redis', $store);
         // 匿名读在连接断开后仍可从数据库确认缺行。
