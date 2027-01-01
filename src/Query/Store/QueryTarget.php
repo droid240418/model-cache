@@ -25,6 +25,7 @@ final readonly class QueryTarget
      * @param int $maxTags 单个指纹允许的标签数
      * @param int $maxBytes 单条快照的字节上限
      * @param bool $paginated 是否必须包含分页总数，仅 paginate 为真
+     * @param RegistrationValidator|null $validator 可信调用端指定的候选协议，缺省沿用 ORM v2
      * @return void
      * @prompt 名称和标签已经过摘要处理；登记前要用验证信息确认旧载荷能按本次分页形状读取。
      */
@@ -38,6 +39,7 @@ final readonly class QueryTarget
         public int $maxTags,
         public int $maxBytes,
         public bool $paginated = false,
+        private ?RegistrationValidator $validator = null,
     ) {
     }
 
@@ -53,6 +55,11 @@ final readonly class QueryTarget
         // 超限载荷不能参与补登记，解码前先拒绝以免占用名称和额外内存。
         if (strlen($payload) > $this->maxBytes) {
             throw new QueryCacheSerializationException('Oversized query snapshot.');
+        }
+        // 只有调用端显式选择其他协议时才切换；校验失败不能退回 ORM 解码。
+        if ($this->validator !== null) {
+            $this->validator->validate($payload, $this->verification);
+            return;
         }
         QuerySnapshot::decode($payload, $this->verification, $this->paginated);
     }

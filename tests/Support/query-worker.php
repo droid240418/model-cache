@@ -19,6 +19,15 @@ $container = Fixture::container(['query' => ['enabled' => true, 'namespace' => $
     'load_lease_ms' => $mode === 'crash' ? 500 : 30000]]);
 // 子进程要与父进程访问相同后端，否则两个独立实例无法验证名称互斥。
 $client = $server === 'cluster' ? new RedisCluster(null, explode(',', getenv('MC_TEST_CLUSTER_SEEDS')), 2, 2) : Fixture::redis();
+// 独立进程只删除共享结果，父进程的请求账本必须保持独立。
+if ($mode === 'callback-delete') {
+    // 仅此模式启用闭包入口，其他历史用例仍只访问 ORM 缓存。
+    $container->get(\Hyperf\Contract\ConfigInterface::class)->set('model_cache.callback_query.enabled', true);
+    // 使用同一作用域的正式适配器，避免直接删除 Redis 字段绕过协议。
+    $container->set('query.redis', new RedisQueryCacheStore(static fn (Closure $call) => $call($client)));
+    // 带标签的精确删除可以区分实际匹配与幂等缺失。
+    exit((new TestEntity())->forgetQueryCache('old', ['original']) ? 0 : 1);
+}
 $paused = false;
 // 在独立进程借用客户端时插入屏障，控制登记或发布时序。
 $container->set('query.redis', new RedisQueryCacheStore(static function (Closure $call) use ($client, &$paused, $mode) {

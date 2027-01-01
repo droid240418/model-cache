@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 return [
     'context' => ['enabled' => false, 'max_entries' => 1000, 'wait_timeout' => 5.0],
+    'callback_query' => ['enabled' => false, 'max_depth' => 32, 'max_nodes' => 16384, 'model_types' => []],
     'query' => [
         'enabled' => false,
         'store' => null,

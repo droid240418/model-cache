@@ -10,6 +10,8 @@ use HyperfTest\ModelCache\Support\ChainProbe;
 use HyperfTest\ModelCache\Support\Fixture;
 use HyperfTest\ModelCache\Support\TestEntity;
 use Hyperf\Database\Exception\QueryException;
+use Hyperf\Database\Model\Builder;
+use Hyperf\Database\Model\Collection;
 use Hyperf\Database\MySqlConnection;
 use Hyperf\ModelCache\Context\RequestScope;
 use Hyperf\ModelCache\Exception\QueryCacheException;
@@ -39,6 +41,44 @@ final class QueryPrototypeMysqlTest extends TestCase
             self::markTestSkipped('Isolated MySQL required.');
         }
         Fixture::container();
+    }
+
+    /**
+     * 用实际 MySQL 连接验证闭包直接返回集合、修改模型和刷新。
+     * @return void
+     * @throws Throwable 数据库读取或请求复放失败
+     * @prompt 不依赖测试行的可变业务字段，只比较固定主键和二进制表达式。
+     */
+    public function testCallbackCollectionOnMysql(): void
+    {
+        Fixture::container(['callback_query' => ['enabled' => true]]);
+        RequestScope::run(static function (): void {
+            // 使用已有的隔离种子表，不写入额外测试行。
+            $model = (new TestEntity())->setTable('user');
+            $db = $model->getConnection();
+            self::assertInstanceOf(MySqlConnection::class, $db);
+            $db->enableQueryLog();
+            $db->flushQueryLog();
+            $load = static function (Builder $query): Collection {
+                // 同时验证二进制列和无主键别名投影。
+                $query->selectRaw("id AS source_id, X'00FF' AS payload");
+                $query->where('id', 1);
+                return $query->get();
+            };
+            $cold = $model->cacheQuery($load, 'mysql');
+            $first = $cold->first();
+            $first->setAttribute('payload', 'changed');
+            $hot = $model->cacheQuery($load, 'mysql');
+            self::assertNotSame($cold, $hot);
+            self::assertCount(1, $hot);
+            // 热读不受冷读对象变化影响。
+            self::assertSame("\0\xff", $hot->first()->getAttribute('payload'));
+            // 只有第一次读取执行查询。
+            self::assertCount(1, $db->getQueryLog());
+            $model->clearQueryCache($load, 'mysql');
+            // 刷新必须再读一次。
+            self::assertCount(2, $db->getQueryLog());
+        });
     }
 
     /**

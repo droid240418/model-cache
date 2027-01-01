@@ -10,6 +10,9 @@ use Hyperf\Engine\Coroutine;
 use Hyperf\ModelCache\Exception\QueryCacheInvalidArgumentException as InvalidArgumentException;
 use Hyperf\ModelCache\Exception\QueryCacheKeyConflictException;
 use Hyperf\ModelCache\Exception\QueryCacheStorageException;
+use Hyperf\ModelCache\Exception\QueryCacheSerializationException;
+use Hyperf\ModelCache\Query\CallbackCodec;
+use Hyperf\ModelCache\Query\CallbackQuery;
 use Hyperf\ModelCache\Query\QueryCacheManager;
 use Hyperf\ModelCache\Query\QueryPlan;
 use Hyperf\ModelCache\Query\QuerySnapshot;
@@ -33,6 +36,9 @@ final class QueryCacheState
 
     private int $bytes = 0;
 
+    /** @var array<int,int> 本请求中等待者到加载者的有向边 */
+    private array $waitingFor = [];
+
     /**
      * 复用请求生命周期及等待策略，查询快照单独计费。
      * @param RequestCacheState $request 负责检查请求关闭和协程取消的宿主
@@ -50,9 +56,9 @@ final class QueryCacheState
 
     /**
      * 合并同指纹读取。仅请求缓存时在本地维护关联，有共享层时由后端确认新增关联。
-     * @param QueryPlan $plan 查询身份和本次预算
+     * @param QueryPlan|CallbackQuery $plan 查询身份和本次预算
      * @param QueryOptions $options 名称及标签已转换为摘要的策略
-     * @param Closure(QuerySnapshot):mixed $run 执行原生查询或复放已有快照
+     * @param Closure $run ORM 接收行快照；闭包回源接收有效分组并返回结果和发布资格
      * @param (Closure(QueryEntry,Closure():bool,?Closure):mixed)|null $shared 共享加载、发布权检查及可选的接管确认
      * @return mixed 本次独立水合得到的原生结果
      * @throws LogicException 请求关闭或同协程递归加载同一指纹
@@ -64,7 +70,7 @@ final class QueryCacheState
      * @throws Throwable 原生读取、模型事件或共享加载回调自行抛出的异常
      * @prompt 刷新接管可多次唤醒同一等待者。每次醒来重查索引，但不能重置等待期限。
      */
-    public function execute(QueryPlan $plan, array $options, Closure $run, ?Closure $shared = null): mixed
+    public function execute(QueryPlan|CallbackQuery $plan, array $options, Closure $run, ?Closure $shared = null): mixed
     {
         $id = $plan->fingerprint;
         $key = $options['key'];
@@ -72,6 +78,7 @@ final class QueryCacheState
         $config = $plan->config;
         // 刷新接管可多次唤醒同一等待者。每次醒来重查索引，但不能重置等待期限。
         $deadline = hrtime(true) + $this->timeout * 1e9;
+        $restored = null;
         while (true) {
             $this->request->assertActive();
             $this->expire();
@@ -106,6 +113,10 @@ final class QueryCacheState
                 && $current->verification !== $plan->verification
             ) {
                 QueryCacheManager::record('bypass_identity');
+                // 闭包身份不符时禁止覆盖原条目。
+                if ($plan instanceof CallbackQuery) {
+                    throw new QueryCacheStorageException('acquire', 'identity');
+                }
                 // 用独立快照承接本次原生读取，避免冲突结果污染现有占位。
                 return $run(new QuerySnapshot());
             }
@@ -113,6 +124,47 @@ final class QueryCacheState
             $waiting = $this->takeovers[$id] ?? null;
             // 没有接管决议在途时，才可依据当前条目的发布状态决定是否等待。
             if (! $waiting) {
+                // 在计算标签增量前完成整树验证。恢复过程可能解析连接或分页路径。
+                if (
+                    // ORM 快照仍走原有行复放路径。
+                    $plan instanceof CallbackQuery
+                    // 刷新无需读回旧载荷。
+                    && ! $refresh
+                    // 在途占位没有编码结果。
+                    && is_string($current?->snapshot)
+                    // 共享补登记须校验后端当前载荷，不能先恢复本地旧代次。
+                    && (! $shared
+                        // 已登记的标签允许请求内直接命中。
+                        || ! array_diff($options['tags'], $current->tags))
+                ) {
+                    try {
+                        $restored = $plan->codec->restore($current->snapshot);
+                    } catch (QueryCacheSerializationException $error) {
+                        // 严格读和降级读都应暴露损坏副本的数量。
+                        QueryCacheManager::record('callback_invalid_payload');
+                        // 只移除仍属于当前代次的损坏副本。
+                        if (($this->entries[$id] ?? null) === $current) {
+                            unset($this->entries[$id]);
+                            $this->bytes -= $current->bytes;
+                        }
+                        // 带标签时不能把未经验证的候选登记成有效命中。
+                        if ($options['tags']) {
+                            throw $error;
+                        }
+                        // 无标签时只回源一次，禁止发布。
+                        return $run([])[0];
+                    }
+                    $this->request->assertActive();
+                    // 解析过程中被接管或到期时重查，不能把旧结果交给新代次。
+                    if (
+                        // 删除或接管已经换掉原条目。
+                        ($this->entries[$id] ?? null) !== $current
+                        // 恢复期间耗尽剩余寿命。
+                        || $current->expires <= hrtime(true)
+                    ) {
+                        continue;
+                    }
+                }
                 // 无条目可直接加载，已有快照可复放；两者都无需等待加载者。
                 if (
                     // 没有条目时可直接争取加载权。
@@ -139,6 +191,35 @@ final class QueryCacheState
             }
             QueryCacheManager::record('request_wait');
             $remaining = ($deadline - hrtime(true)) / 1e9;
+            // 闭包可嵌套其他键，等待前检查请求内的跨协程环。
+            if ($plan instanceof CallbackQuery) {
+                $owner = Coroutine::id();
+                $next = $waiting->owner;
+                while (isset($this->waitingFor[$next])) {
+                    $next = $this->waitingFor[$next];
+                    // 继续等待将闭合环路，失败方退出并释放自己的槽位。
+                    if ($next === $owner) {
+                        throw new LogicException('Circular callback query wait.');
+                    }
+                }
+                // 多次唤醒不得重置截止时间。
+                if ($remaining <= 0) {
+                    QueryCacheManager::record('callback_wait_timeout');
+                    throw new QueryCacheStorageException('acquire', 'request_wait');
+                }
+                $this->waitingFor[$owner] = $waiting->owner;
+                try {
+                    $waiting->wait($remaining);
+                } catch (RuntimeException) {
+                    // 取消优先于普通等待超时。
+                    $this->request->assertActive();
+                    QueryCacheManager::record('callback_wait_timeout');
+                    throw new QueryCacheStorageException('acquire', 'request_wait');
+                } finally {
+                    unset($this->waitingFor[$owner]);
+                }
+                continue;
+            }
             // 多次唤醒共用同一截止时间，预算耗尽后不能再进入等待。
             if ($remaining <= 0) {
                 throw new \RuntimeException('Timed out waiting for a query cache load.');
@@ -161,6 +242,11 @@ final class QueryCacheState
                 // 请求的所有标签都已登记时才允许跳过远端补登记。
                 && ! array_diff($options['tags'], $current->tags)
             ) {
+                // 闭包热读已在等待循环中完成整树复放。
+                if ($plan instanceof CallbackQuery) {
+                    $plan->outcome = 'hit_context';
+                    return $restored;
+                }
                 QueryCacheManager::record('request_hit');
                 return $run(clone $current->snapshot);
             }
@@ -212,12 +298,21 @@ final class QueryCacheState
                 // 同一增量也要计入整个请求已用的预算。
                 || $this->bytes + $delta > $config['max_context_bytes']
             ) {
+                // 闭包请求的补登记失败单独统计。
+                if ($plan instanceof CallbackQuery) {
+                    QueryCacheManager::record('callback_capacity');
+                }
                 throw new QueryCacheStorageException('acquire', 'metadata_capacity');
             }
             $current->names = $names;
             $current->tags = $tags;
             $current->bytes += $delta;
             $this->bytes += $delta;
+            // 快照存在即命中，不以恢复后的业务值判断。
+            if ($plan instanceof CallbackQuery) {
+                $plan->outcome = 'hit_context';
+                return $restored;
+            }
             QueryCacheManager::record('request_hit');
             return $run(clone $current->snapshot);
         }
@@ -229,6 +324,11 @@ final class QueryCacheState
             && count($this->entries) >= $this->limit
         ) {
             QueryCacheManager::record('bypass_capacity');
+            // 无槽位时仍按只读约束执行一次，但不能发布。
+            if ($plan instanceof CallbackQuery) {
+                QueryCacheManager::record('callback_capacity');
+                return $run($tags)[0];
+            }
             // 使用临时快照返回原生查询结果，避免容量不足影响读取或挤掉已有条目。
             return $run(new QuerySnapshot());
         }
@@ -238,13 +338,76 @@ final class QueryCacheState
         // 替换时先扣除旧快照占用，新建条目没有可释放的字节。
         $this->bytes -= $current->bytes ?? 0;
         $this->entries[$id] = $entry;
+        // 在唤醒旧等待者前扣除已知标签预算，嵌套调用只能使用剩余空间。
+        if ($plan instanceof CallbackQuery) {
+            // 刷新即使容量不足也必须撤销旧值。
+            if (
+                // 元数据本身已超过单项限制。
+                $metadata > $config['max_result_bytes']
+                // 请求没有足够的剩余容量。
+                || $this->bytes + $metadata > $config['max_context_bytes']
+            ) {
+                unset($this->entries[$id]);
+                $current?->flight->finish();
+                QueryCacheManager::record('callback_capacity');
+                // 只返回业务值，不向外暴露内部发布标志。
+                return $run($tags)[0];
+            }
+            $entry->bytes = $metadata;
+            $this->bytes += $metadata;
+        }
         $current?->flight->finish();
-        $snapshot = new QuerySnapshot();
         // 刷新是主动回源，已单独记账，不能再计作普通未命中。
         if (! $refresh) {
             QueryCacheManager::record('miss');
         }
         try {
+            // 闭包快照保存最终返回值，不能走 ORM 空行或模型缺失异常的处理流程。
+            if ($plan instanceof CallbackQuery) {
+                [$result, $publish] = $run($tags);
+                $this->request->assertActive();
+                // 旧加载仅可交还结果，禁止修改后继条目。
+                if (
+                    // 写入尝试或路由漂移撤销资格。
+                    ! $publish
+                    // 删除或刷新已替换占位。
+                    || ($this->entries[$id] ?? null) !== $entry
+                ) {
+                    return $result;
+                }
+                // 仅顶层空值受 force 影响，布尔假和数字零照常发布。
+                if (
+                    // 强制缓存仍须通过后续安全检查。
+                    ! $options['force']
+                    // 空集合和空分页与空数组遵循相同规则。
+                    && CallbackCodec::emptyResult($result)
+                ) {
+                    QueryCacheManager::record('callback_empty_skipped');
+                    return $result;
+                }
+                // 标签已预付费用，按两项预算的较小余额检查整树。
+                $limit = min($config['max_result_bytes'] - $metadata, $config['max_context_bytes'] - $this->bytes);
+                $value = $plan->codec->encode($result, $limit);
+                $this->request->assertActive();
+                // 整树可复用才提交；其他情况由 finally 释放预留。
+                if (
+                    // 非空字节串也可以表示合法 null。
+                    $value !== null
+                    // 模型类型解析可能让出协程，重新确认加载权。
+                    && ($this->entries[$id] ?? null) === $entry
+                    // 其他条目可能已占用原先的余额。
+                    && $this->bytes + strlen($value) <= $config['max_context_bytes']
+                ) {
+                    $entry->snapshot = $value;
+                    $entry->bytes += strlen($value);
+                    $this->bytes += strlen($value);
+                    // 寿命从发布开始计算，未指定时继承查询策略。
+                    $entry->expires = hrtime(true) + ($options['ttl'] ?? $config['ttl']) * 1000000000;
+                    $plan->outcome = 'loaded';
+                }
+                return $result;
+            }
+            $snapshot = new QuerySnapshot();
             $missing = null;
             try {
                 $result = $run($snapshot);
@@ -314,6 +477,7 @@ final class QueryCacheState
                 // 失败时也只能撤回自己的占位，不能删除接管者的条目。
                 && ($this->entries[$id] ?? null) === $entry
             ) {
+                $this->bytes -= $entry->bytes;
                 unset($this->entries[$id]);
             }
             $entry->flight->finish();
@@ -322,14 +486,14 @@ final class QueryCacheState
 
     /**
      * 为共享读取占位，后端返回后仅接纳仍有效且预算允许的副本。
-     * @param QueryPlan $plan 提供指纹及请求字节上限
+     * @param QueryPlan|CallbackQuery $plan 提供指纹及请求字节上限
      * @param QueryEntry|null $previous 被本次刷新或补登记取代的条目
      * @param Closure(QueryEntry,Closure():bool,?Closure):mixed $load 接收占位、发布权检查和可选的接管确认
      * @return mixed 后端命中或数据库回源的原生结果
      * @throws Throwable 撤销本次占位后原样传播加载、取消或水合异常
      * @prompt 刷新预留等待期间旧加载者可能先完成。明确冲突时保留其结果，响应丢失时撤销可疑副本。
      */
-    private function shared(QueryPlan $plan, ?QueryEntry $previous, Closure $load): mixed
+    private function shared(QueryPlan|CallbackQuery $plan, ?QueryEntry $previous, Closure $load): mixed
     {
         $id = $plan->fingerprint;
         // 用当前协程标识临时加载者；后端确认前不继承旧副本的名称或标签。
@@ -378,6 +542,16 @@ final class QueryCacheState
             // 只有待裁决的接管才传入回调，让后端成功换发许可后再切换占位。
             $result = $load($entry, $owns, $decision ? $claim : null);
             $this->request->assertActive();
+            // 等待共享关联时遇到组删除，保留原调用结果，但下一次读取须重查后端。
+            if (
+                // 标签尚未返回时无法证明本次命中与删除无关。
+                $entry->promotionBlocked
+                // 后继占位不能由旧响应移除。
+                && $owns()
+            ) {
+                unset($this->entries[$id]);
+                return $result;
+            }
             // 发布响应在途时也可能发生删除；失去占位后不能把旧响应计入新条目。
             if (
                 // 存储返回前可能被撤权，提升前复核当前占位。
@@ -394,6 +568,15 @@ final class QueryCacheState
                 // 仍持有占位但未通过提升检查时释放它，已被接管的条目由新加载者管理。
                 // 仅存在实际快照时区分超期和容量拒绝，普通跳过发布不计入这两类。
                 if ($entry->snapshot) {
+                    // 共享确认后仍可能没有空间容纳本地副本。
+                    if (
+                        // 仅补充新协议计数。
+                        $plan instanceof CallbackQuery
+                        // 排除本地期限耗尽。
+                        && $entry->expires > hrtime(true)
+                    ) {
+                        QueryCacheManager::record('callback_capacity');
+                    }
                     // 先核对剩余寿命，仍然有效却无法提升时才归入容量限制。
                     QueryCacheManager::record($entry->expires <= hrtime(true) ? 'expired' : 'CapacityExceeded');
                 }
@@ -411,6 +594,8 @@ final class QueryCacheState
                     $previous?->snapshot
                     // 仅明确拒绝才能证明后端未改动，响应丢失不能猜测成功与否。
                     && $entry->registrationRejected
+                    // 登记被拒绝也不能恢复并发组删除前的旧副本。
+                    && ! $entry->promotionBlocked
                 ) {
                     $this->entries[$id] = $previous;
                     $this->bytes += $previous->bytes;
@@ -500,6 +685,21 @@ final class QueryCacheState
             || $name !== null;
         $removed = [];
         foreach ($this->entries as $fingerprint => $entry) {
+            // 共享命中可能继承调用方没有传入的标签。响应返回前不确定归属，只禁止本地提升。
+            if (
+                // 精确删除已有指纹可定位，无需影响同范围其他占位。
+                ! $exact
+                // 无条件清理仍直接撤销全部匹配项。
+                && $tags
+                // 不影响其他模型、命名空间或协议。
+                && $entry->scope === $scope
+                // 已发布副本按实际标签过滤。
+                && $entry->snapshot === null
+                // 已获得许可的有标签加载按已确认关联处理。
+                && ! $entry->tags
+            ) {
+                $entry->promotionBlocked = true;
+            }
             // 精确目标与分组过滤同时生效，不能因同组而删除另一个指纹。
             if (
                 // 跨范围的条目即使名称相同也不参与本次失效。

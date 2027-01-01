@@ -4,10 +4,50 @@ import os
 import signal
 import subprocess
 import time
+from http.client import HTTPConnection
 from urllib.request import urlopen
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
+requests = int(os.environ.get('MC_CALLBACK_REQUESTS', '0'))
+
+
+def callbacks(port, mode, first):
+    # 启动探测也执行一次冷读，后续请求只允许共享命中和本地命中。
+    workers = {}
+    memory = {}
+    connection = HTTPConnection('127.0.0.1', port, timeout=5)
+    for index in range(requests + 1):
+        if index == 0:
+            data = first
+        else:
+            # 定期轮换 HTTP 连接，让 BASE 的两个进程均有机会接收请求。
+            if index % 32 == 0:
+                connection.close()
+            connection.request('GET', '/')
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise RuntimeError(mode, index, response.status, response.read(512))
+                data = json.load(response)
+        pid = data['pid']
+        metrics = data['metrics']
+        previous = workers.get(pid, {})
+        assert data['released'] and data['stack'] == data['retained'] == 0, data
+        assert data['queries'] == int(index == 0), data
+        assert data['db_idle'] == 1, data
+        # 冷读需要预留与发布，各 Worker 首次借用还需要一次启动检查。
+        assert data['borrowed'] == data['returned'] == 1 + int(index == 0) + int(not previous), data
+        for name, expected in [('invoked', index == 0), ('loaded', index == 0), ('hit_shared', index > 0), ('hit_context', True)]:
+            key = 'callback_' + name
+            assert metrics.get(key, 0) - previous.get(key, 0) == int(expected), data
+        workers[pid] = metrics
+        memory[pid] = (data['before_gc'], data['after_gc'])
+        if index % 1000 == 0 or index == requests:
+            print(mode, index, memory, flush=True)
+    connection.close()
+    assert len(workers) == 2, workers
+
+
 (root / 'runtime').mkdir(exist_ok=True)
 for index, mode in enumerate(("base", "process")):
     port = 19501 + index
@@ -31,6 +71,10 @@ for index, mode in enumerate(("base", "process")):
                         log.seek(0)
                         raise RuntimeError(mode + " startup failed: " + log.read())
                     time.sleep(0.1)
+            # 闭包长测独立启动，默认仍执行原主键回归。
+            if requests:
+                callbacks(port, mode, data)
+                continue
             for attempt in range(6):
                 with urlopen("http://127.0.0.1:%d/" % port, timeout=5) as response:
                     data = json.load(response)

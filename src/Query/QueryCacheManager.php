@@ -131,6 +131,257 @@ final class QueryCacheManager
     }
 
     /**
+     * 协调闭包请求和共享存储，保持两层等待预算相互独立。
+     * @param CallbackQuery $plan 闭包结果的作用域、身份和可信编码器
+     * @param QueryOptions $options 已摘要化的标签和读取策略
+     * @param Closure(list<string>):array{mixed,bool} $run 只读回源及发布资格
+     * @return mixed 原始闭包值或独立复放结果
+     * @throws Throwable 缓存协调、只读检查或业务闭包失败
+     * @prompt 共享等待从实际访问后端时起算，不能把本地排队耗时重复扣减。
+     */
+    public function executeCallback(CallbackQuery $plan, array $options, Closure $run): mixed
+    {
+        // 仅请求层时不构造后端目标，也不分配租期。
+        if (! $this->store) {
+            return $this->local->execute($plan, $options, $run);
+        }
+        // 显式键已经决定指纹，无需再占用 ORM 名称索引。
+        $target = new QueryTarget($plan->scope, $plan->fingerprint, $plan->verification, null, $options['tags'],
+            $this->config['max_aliases'], $this->config['max_tags'], $this->config['max_result_bytes'], validator: $plan->codec);
+        $load = fn (?QueryEntry $entry, Closure $owns, ?Closure $claim = null) =>
+            $this->loadCallback($target, $plan, $options, $run, $entry, $owns, $claim);
+        // 无请求层时仍由共享许可控制回填。
+        return $this->local ? $this->local->execute($plan, $options, $run, $load) : $load(null, static fn () => true);
+    }
+
+    /**
+     * 执行闭包共享读取，业务调用始终位于适配器异常处理之外。
+     * @param QueryTarget $target 无名称的显式指纹目标
+     * @param CallbackQuery $plan 此次操作的复放许可、预算与终态
+     * @param QueryOptions $options 寿命、刷新、空值和分组策略
+     * @param Closure(list<string>):array{mixed,bool} $run 返回最终结果与发布资格
+     * @param QueryEntry|null $entry 可选的请求占位
+     * @param Closure():bool $owns 本地加载权是否仍属于本次操作
+     * @param (Closure():void)|null $claim 接管已在途的本地加载
+     * @return mixed 热读独立复放结果或本次业务值
+     * @throws QueryCacheStorageException 严格读取、刷新或发布未获确认
+     * @throws QueryCacheSerializationException 带标签的命中无法复放
+     * @throws Throwable 业务闭包、参数校验或生命周期检查失败
+     * @prompt 已执行的闭包绝不能因写入、释放或响应丢失而重新执行。
+     */
+    private function loadCallback(QueryTarget $target, CallbackQuery $plan, array $options, Closure $run, ?QueryEntry $entry, Closure $owns, ?Closure $claim): mixed
+    {
+        $codec = $plan->codec;
+        $refresh = $options['refresh'];
+        // 刷新要求确认旧结果已被撤销。
+        $strict = $refresh
+            // 带标签读必须确认登记，不允许无关联降级。
+            || $target->tags;
+        $permit = null;
+        try {
+            try {
+                $start = hrtime(true);
+                // 闭包即使无标签也要等待当前加载者，避免并发重复组装。
+                if ($this->config['mode'] === 'atomic') {
+                    $deadline = $start + $this->config['metadata_wait_ms'] * 1000000;
+                    [$decision, $start] = $this->acquire($target, $refresh, $deadline, true);
+                    $permit = $decision->permit;
+                    $hit = $decision->hit;
+                } elseif ($refresh) {
+                    // 基础模式刷新先确认删除，避免回源失败后恢复旧结果。
+                    $this->io('delete', fn () => $this->store->delete($target->fingerprint));
+                    $hit = null;
+                } else {
+                    // 基础后端只读取一个精确指纹。
+                    $hit = $this->io('read', fn () => $this->store->read($target->fingerprint));
+                }
+                // 命中先验证协议和有效期，合法业务 null 不代表缺失。
+                if ($hit) {
+                    $tags = $hit->tags;
+                    $payload = $hit->payload;
+                    // 自定义后端也必须遵守关联、字节和时钟约束。
+                    if (
+                        // 刷新必须取得新加载权。
+                        $refresh
+                        // 闭包协议没有别名。
+                        || $hit->names
+                        // 不能漏记任何调用方要求的标签。
+                        || array_diff($target->tags, $tags)
+                        // 后端不能绕过本地关联上限。
+                        || count($tags) > $target->maxTags
+                        // 载荷和关联共用单条预算。
+                        || strlen($payload) + strlen(serialize([[], $tags])) > $target->maxBytes
+                        // 到期条目不可复放。
+                        || $hit->remainingMs <= 0
+                        // 限制毫秒到单调时钟的转换。
+                        || $hit->remainingMs > intdiv(PHP_INT_MAX - $start, 1000000)
+                    ) {
+                        throw new QueryCacheSerializationException('Invalid callback cache hit.');
+                    }
+                    $result = $codec->restore($payload);
+                    $expires = $start + $hit->remainingMs * 1000000;
+                }
+            } catch (QueryCacheInvalidArgumentException $error) {
+                // 后端明确拒绝补登记，原本地快照仍可使用。
+                if ($entry) {
+                    $entry->registrationRejected = true;
+                }
+                throw $error;
+            } catch (QueryCacheStorageException|QueryCacheSerializationException $error) {
+                // 仅统计读取阶段的故障，用户闭包可能抛出同名异常。
+                if ($error instanceof QueryCacheSerializationException) {
+                    self::record('callback_invalid_payload');
+                } elseif ($error->stage === 'metadata_wait') {
+                    // 两种超时降级策略共享原因计数。
+                    self::record('callback_wait_timeout');
+                }
+                // 请求取消优先于降级回源。
+                RequestScope::current()?->assertActive();
+                // 元数据不足发生在提交前；其他刷新故障须按接管未知处理。
+                if (
+                    // 序列化拒绝没有存储阶段。
+                    $error instanceof QueryCacheStorageException
+                    // 此时旧许可尚未改变。
+                    && $error->stage === 'metadata_capacity'
+                ) {
+                    self::record('callback_capacity');
+                    // 无请求层时不保留拒绝标志。
+                    if ($entry) {
+                        $entry->registrationRejected = true;
+                    }
+                } elseif ($refresh) {
+                    // 无法确认后端是否接管，只清除此协议与作用域的本地状态。
+                    $this->local?->forget($target->scope, null, null, []);
+                }
+                // 严格读取必须把故障交给调用方。
+                if ($strict) {
+                    throw $error;
+                }
+                // 无许可回源只允许返回结果，不能提升到任一缓存层。
+                return $run([])[0];
+            }
+            // 取得许可时请求可能已经关闭。
+            RequestScope::current()?->assertActive();
+            // 只有确认后端换发许可后才允许接管本地旧加载。
+            if ($permit) {
+                $claim?->__invoke();
+            }
+            // 热读不调用业务闭包，也不续期。
+            if ($hit) {
+                $plan->outcome = 'hit_shared';
+            } else {
+                // 继承的标签同样参与递归删除检查。
+                $tags = array_keys($permit->tagVersions ?? []);
+                // 让本地条件删除也能识别在途加载。
+                if ($entry) {
+                    $entry->tags = $tags;
+                }
+                [$result, $publish] = $run($tags);
+                // 关闭中的请求不能继续编码结果。
+                RequestScope::current()?->assertActive();
+                // 路由漂移或写入拒绝时不能继续编码。
+                if (! $publish) {
+                    return $result;
+                }
+                // 只统计因顶层空值跳过的结果。
+                if (
+                    // force 只放宽顶层空值。
+                    ! $options['force']
+                    // 空分页依据当前页判断。
+                    && CallbackCodec::emptyResult($result)
+                ) {
+                    self::record('callback_empty_skipped');
+                    return $result;
+                }
+                // 共享容量独立于请求剩余容量，后者只约束提升。
+                $payload = $codec->encode($result, $target->maxBytes - strlen(serialize([[], $tags])));
+                // 编码可能调用当前分页路径解析器。
+                RequestScope::current()?->assertActive();
+                // 编码期间可能发生取消、删除或接管。
+                if (
+                    // 整树无法无损复放。
+                    $payload === null
+                    // 后继加载有独立发布权。
+                    || ! $owns()
+                ) {
+                    return $result;
+                }
+                // 从提交开始计时，网络耗时不延长本地有效期。
+                $ttl = $options['ttl'] ?? $this->config['ttl'];
+                $expires = hrtime(true) + $ttl * 1000000000;
+                try {
+                    // 原子许可不能退化成无条件基础写入。
+                    if ($permit) {
+                        // 仅原始令牌可以提交这份载荷。
+                        $status = $this->io('publish', fn () => $this->store->publish($permit, $payload, $ttl));
+                    } else {
+                        // basic 没有跨请求撤销旧发布权的保证。
+                        $this->io('write', fn () => $this->store->write($target->fingerprint, $payload, $ttl));
+                        $status = PublishResult::Published;
+                    }
+                } catch (QueryCacheStorageException) {
+                    // 发布响应丢失时不能推断写入失败。
+                    self::record('callback_commit_unknown');
+                    // 存储故障不能掩盖请求取消。
+                    RequestScope::current()?->assertActive();
+                    // 不能根据断连推断后端未提交，更不能重试写入。
+                    if ($strict) {
+                        throw new QueryCacheStorageException('publish', 'commit_unknown');
+                    }
+                    return $result;
+                }
+                // 后端提交完成后再决定本地提升资格。
+                RequestScope::current()?->assertActive();
+                // 闭包没有名称，任何名称决议都意味着适配器协议不兼容。
+                if (in_array($status, [PublishResult::KeyConflict, PublishResult::BindingChanged], true)) {
+                    throw new QueryCacheStorageException('publish', 'protocol');
+                }
+                // 租期、代次、标签或容量拒绝时仅返回业务结果。
+                if ($status !== PublishResult::Published) {
+                    // 容量拒绝和令牌或关联失效有不同的排查方向。
+                    self::record($status === PublishResult::CapacityExceeded ? 'callback_capacity' : 'callback_lease_lost');
+                    return $result;
+                }
+                $plan->outcome = 'loaded';
+                $permit = null;
+            }
+            // 请求层在返回时再次核对代次、剩余寿命和累计预算。
+            if ($entry) {
+                $entry->tags = $tags;
+                $entry->expires = $expires;
+                // 关联与已编码载荷同时占用请求余额。
+                $entry->bytes = strlen($payload) + strlen(serialize([[], $tags]));
+                $entry->snapshot = $payload;
+            }
+            return $result;
+        } finally {
+            // 清理只针对尚未确认的许可，禁止覆盖业务异常和后继结果。
+            if ($permit) {
+                try {
+                    $this->store->release($permit);
+                } catch (Throwable) {
+                    // 依赖租期回收，不能因为释放失败再次执行闭包。
+                    self::record('callback_release_failure');
+                }
+            }
+        }
+    }
+
+    /**
+     * 删除已规范化的闭包键或标签，不重复摘要化。
+     * @param string $scope 当前闭包范围
+     * @param string|null $id 精确指纹，组删除时为空
+     * @param list<string> $tags 规范化的标签摘要
+     * @return bool 删除成功或幂等缺失为真
+     * @throws QueryCacheException 共享删除失败
+     * @prompt 共享端精确缺失仍应移除对应本地副本，不能误删整个模型范围。
+     */
+    public function forgetCallback(string $scope, ?string $id, array $tags): bool
+    {
+        return $this->invalidate($scope, $id, null, $tags, true);
+    }
+
+    /**
      * 先确认共享删除结果，再撤销本请求可继续命中的副本。
      * @param string $scope 当前隔离范围摘要
      * @param string|null $id 构造器提供的精确指纹
@@ -144,6 +395,22 @@ final class QueryCacheManager
     public function forget(string $scope, ?string $id, ?string $name, array $tags): bool
     {
         [$name, $tags] = $this->metadata($name, $tags);
+        return $this->invalidate($scope, $id, $name, $tags, false);
+    }
+
+    /**
+     * 统一处理后端删除确认和请求副本撤销。
+     * @param string $scope 隔离范围摘要
+     * @param string|null $id 精确指纹
+     * @param string|null $name ORM 名称摘要
+     * @param list<string> $tags 标签摘要
+     * @param bool $callback 闭包使用精确指纹或按组失效
+     * @return bool 已确认幂等成功或实际删除
+     * @throws QueryCacheException 无法确认后端结果
+     * @prompt 共享层决定过滤结果，不能用过时本地标签替代。
+     */
+    private function invalidate(string $scope, ?string $id, ?string $name, array $tags, bool $callback): bool
+    {
         // 仅请求模式没有共享状态需要协调，本地过滤结果就是最终删除结果。
         if (! $this->store) {
             return $this->local->forget($scope, $id, $name, $tags);
@@ -169,7 +436,10 @@ final class QueryCacheManager
                 ) {
                     return false;
                 }
-                $id = $result->fingerprint;
+                // ORM 名称可能重新绑定，闭包始终以调用时的精确指纹为准。
+                if (! $callback) {
+                    $id = $result->fingerprint;
+                }
             }
         } catch (QueryCacheException $error) {
             // 后端可能已提交。只撤销当前范围的本地状态，不能重发更宽泛的后端删除。
@@ -177,7 +447,11 @@ final class QueryCacheManager
             throw $error;
         }
         // 组删除和幂等缺失可能没有精确指纹；名称改绑时还要撤销本地旧归属。
-        $this->local?->forget($scope, $id, null, []);
+        // 闭包组删除只清除匹配的本地标签，精确删除已由共享层裁决。
+        $groups = $callback
+            // 有指纹时不能再次用本地标签过滤。
+            && $id === null ? $tags : [];
+        $this->local?->forget($scope, $id, null, $groups);
         // 后端按名称返回了指纹时，还要清除本地名称曾指向的旧副本。
         if (
             // 只有按名称定位时需要把别名映射回本地指纹。
@@ -486,13 +760,14 @@ final class QueryCacheManager
      * @param QueryTarget $target 每次重新检查的查询及关联
      * @param bool $refresh 刷新要求立即接管，不等待其他加载者
      * @param int $deadline 本次登记等待截止时刻（单调时钟纳秒）
+     * @param bool $waitForOwner 闭包普通读即使没有名称和标签也要等待当前加载者
      * @return array{LoadDecision,int} 最终决策及该次调用的起始纳秒数
      * @throws QueryCacheStorageException 等待超时或适配器失败
      * @throws QueryCacheException 名称冲突、候选无效或配置错误
      * @throws QueryCacheInvalidArgumentException 关联数量超限
      * @prompt 名称冲突必须在修改任何关联前拒绝；新登记要复核已验证的载荷代次。
      */
-    private function acquire(QueryTarget $target, bool $refresh, int $deadline): array
+    private function acquire(QueryTarget $target, bool $refresh, int $deadline, bool $waitForOwner = false): array
     {
         $delay = 1000;
         while (true) {
@@ -507,6 +782,8 @@ final class QueryCacheManager
                 || $decision->hit
                 // 普通读取可以在竞争时选择降级，刷新必须确认预留结果。
                 || (! $refresh
+                    // 只有旧 ORM 路径允许无关联读取在首次竞争时直接回源。
+                    && ! $waitForOwner
                     // 显式名称需要等待后端确认归属。
                     && $target->name === null
                     // 不带标签才可跳过分组登记直接回源。

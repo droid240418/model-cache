@@ -49,6 +49,12 @@ final class QueryCacheBootListener implements ListenerInterface
      */
     public function process(object $event): void
     {
+        $callback = QuerySettings::resolveCallback($this->container);
+        // 两种查询共用同一后端，闭包能力包含原 ORM 要求，只需解析一次。
+        if ($callback !== null) {
+            QuerySettings::callbackStore($this->container, $callback['query']);
+            return;
+        }
         $config = QuerySettings::resolve($this->container);
         // 只有显式启用才校验后端能力，禁用状态不能因缺少可选存储而阻止启动。
         if ($config !== null) {

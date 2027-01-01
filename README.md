@@ -6,11 +6,41 @@ The optional enhanced read path is **request scope → Redis → database**. It 
 
 Explicit query caching supports request scope, PSR-16 and atomic Redis storage (disabled by default). See [the design and validation report (中文)](docs/query-result-cache-sdd.md).
 
+New in 3.4.0: [release notes (中文)](docs/release-3.4.0.md) and [explicit callback result caching (中文)](docs/callback-query-cache-sdd.md). `model_cache.callback_query.enabled` defaults to `false`. The `cacheQuery`, `clearQueryCache` and `forgetQueryCache` instance methods support scalars, null, arrays, `stdClass`, eligible persisted models, standard Hyperf and ORM collections, and simple and length-aware paginators. Test representative workloads before enabling this in production.
+
+The callback feature uses `model_cache.query.store` and `model_cache.query.mode` independently of `query.enabled`. With a null store, reuse is limited to the active request. PSR-16 (`basic`) supports exact keys only: tags are rejected and concurrent loaders can repopulate deleted keys. For tags and conditional publication use `atomic` with `RedisQueryCacheStore` or an adapter implementing `CallbackQueryStore`. Only an empty scope string permits cross-request reuse. A nonempty scope limits reuse to the request; a null scope bypasses reads and rejects maintenance.
+
+Inside an active `RequestScope`, with Context and callback caching enabled, return the collection directly:
+
+```php
+$rows = $model->cacheQuery(
+    static fn (\Hyperf\Database\Model\Builder $query) => $query->where('active', 1)->get(),
+    key: 'active:v1',
+    ttl: 60,
+    tags: ['active'],
+);
+```
+
+Include every varying filter and permission scope in the key. Hits rebuild independent objects without rerunning the callback. `force: true` permits empty collections and empty pages. Unsafe members, including dirty models, loaded relations, runtime visibility changes and custom collection subclasses, skip caching for the entire result. Additional model classes require a local `callback_query.model_types` mapping from stable short names to classes.
+
+Benchmark the whole callback before enabling shared storage. In the [local measurements](docs/callback-query-cache-sdd.md#817-p4-闭包性能矩阵), rebuilding a 320-model collection cost more than fetching one indexed row and cloning it 320 times. Prefer small projections of expensive reads. Compare SQL, assembly, snapshot restoration and network costs on representative data.
+
 ## Requirements and installation
 
 PHP 8.2–8.5, Hyperf 3.2, and a compatible Swoole/Engine are the supported matrix. Redis integration needs `hyperf/redis` and ext-redis in the consuming application; Context-only mode can run without them. The default metadata provider supports MySQL. Other backends require an explicit `CompleteRowMetadataProvider`; Manticore query models are not implicitly supported by the MySQL loader.
 
-For local development place this repository beside the application and add a Composer repository:
+To install the fork from its Git tag, configure the consuming project's `composer.json`:
+
+```json
+{
+  "repositories": [
+    {"type": "vcs", "url": "https://github.com/droid240418/model-cache.git", "only": ["hyperf/model-cache"]}
+  ],
+  "require": {"hyperf/model-cache": "3.4.0"}
+}
+```
+
+For local development use this path repository instead, with the checkout beside the application:
 
 ```json
 {
@@ -135,9 +165,11 @@ Stable Redis hits use one `EVAL`. Adding a name or tag to a hit requires two cal
 
 `Hyperf\ModelCache\Query\QueryCacheManager::counters()` returns cumulative counts for the current worker. Compare deltas over the same interval. `request_hit` and `shared_hit` count snapshot reuse. `miss` counts ordinary cache misses, excluding explicit `refresh` attempts. `load` counts top-level database loads through a cache plan, including refreshes and fallbacks. One paginated load can execute two SQL statements. `request_wait` counts waits and `shared_wait` counts backoff steps. `expired` counts observed local expirations; shared stores may report an expired entry as missing. `empty_skipped`, `CapacityExceeded`, `bypass_*` and `no_active_scope` help explain skipped caching. These events can overlap.
 
+Callback reads and refreshes each increment one of `callback_hit_context`, `callback_hit_shared`, `callback_loaded`, `callback_bypassed` or `callback_failed`. `callback_invoked` counts actual executions, including uncached calls. A successful publication counts as loaded even if the request cannot retain a copy. Deletion uses `callback_deleted` (including idempotent success), `callback_unmatched`, `callback_unavailable` or the same `callback_failed` counter. Reason counters can overlap these outcomes. See [callback diagnostics](docs/callback-query-cache-sdd.md#73-观测与诊断).
+
 ### Rollout and rollback
 
-1. Deploy the package with query caching disabled. Check custom builders, macros and model methods for conflicts with `withCache`, `clearCache` and `forgetCache`. With Hyperf's default `newModelBuilder()` factory, `Cacheable` returns a `QueryCacheBuilder` subclass even when disabled. A custom parent factory keeps its original instance and callbacks, even when it returns the standard Builder class. Check that it supports the query methods before using them.
+1. Deploy the package with both query switches disabled. Check custom builders, macros and model methods for conflicts with `withCache`, `clearCache`, `forgetCache`, `cacheQuery`, `clearQueryCache` and `forgetQueryCache`. Deploy callback callers only after all workers support these methods. Remove those calls and drain workers before downgrading the package. With Hyperf's default `newModelBuilder()` factory, `Cacheable` returns a `QueryCacheBuilder` subclass even when disabled. A custom parent factory keeps its original instance and callbacks, even when it returns the standard Builder class. Check that it supports the query methods before using them.
 2. Choose a fresh namespace for each incompatible schema, cast, model, backend or snapshot format change. Drain old workers. Enable caching for explicit reads where stale data is acceptable. Measure the actual workload: a Redis hit can cost more than an indexed database read.
 3. To roll back, disable query caching, remove all calls to the new methods and drain workers before downgrading the package. Use a fresh namespace on restart. Old fields expire automatically. Primary-key cleanup does not remove query snapshots.
 
@@ -181,6 +213,10 @@ composer test
 ```
 
 Create `model_cache_test` before running; tests create and modify only its fixture tables. For local credentials in a private env file, `MODEL_CACHE_TEST_CONFIG=/absolute/private/file.env` reads only `MYSQL_ROOT_PASSWORD` without printing it. `bin/start-cluster.sh` creates a dedicated three-master Cluster container. `python3 bin/check-server.py` runs real two-worker HTTP checks in SWOOLE_BASE and SWOOLE_PROCESS; it inherits the same isolated test environment and shuts down its temporary servers. Do not run this test setup on production.
+
+With the same isolated services, `MC_CALLBACK_REQUESTS=10000 python3 bin/check-server.py` runs a separate callback check. Each mode starts with one cold request followed by 10,000 serial HTTP requests. The runner verifies both worker PIDs, SQL and Redis calls, request cleanup and collection isolation, and reports PHP memory by PID every 1,000 requests.
+
+After the integration suite has initialized the fixture tables, keep the isolated environment and set `MC_TEST_MYSQL_HOST=127.0.0.1`. Run `XDEBUG_MODE=off php -d opcache.enable_cli=0 bin/check-callback-matrix.php array` for the backend comparison. Other shapes are `scalar`, `models`, `page` and `oversize`. Run `XDEBUG_MODE=off php -d opcache.enable_cli=0 bin/check-callback-coordination.php` for contention and tag registration. Each invocation reports one round; use five independent processes per case. Both scripts insert and remove a temporary row and leave randomly scoped keys to expire.
 
 CI resolves development tools separately for PHP 8.2/8.3/8.4/8.5 × MySQL 8.4/9.7 and runs unit, upstream, real MySQL/Redis/Cluster tests, static analysis and both Swoole modes. The checked-in lock records the local PHP 8.5 development resolution; lower-PHP CI uses `composer update` to choose compatible PHPUnit rather than ignoring platform requirements. Version-matrix claims should be based on completed CI, not just this workflow definition.
 

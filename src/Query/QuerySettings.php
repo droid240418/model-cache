@@ -7,6 +7,7 @@ namespace Hyperf\ModelCache\Query;
 use Hyperf\Contract\ConfigInterface;
 use Hyperf\ModelCache\Exception\QueryCacheConfigurationException;
 use Hyperf\ModelCache\Query\Store\AtomicQueryCacheStore;
+use Hyperf\ModelCache\Query\Store\CallbackQueryStore;
 use Hyperf\ModelCache\Query\Store\QueryCacheStore;
 use Hyperf\ModelCache\Query\Store\RedisQueryCacheStore;
 use Psr\Container\ContainerExceptionInterface;
@@ -18,11 +19,12 @@ use Throwable;
  * 统一解析查询缓存配置；只有选定共享存储后才检查其运行环境。
  * @internal
  * @phpstan-type QueryConfig array{
- *     enabled:true, context:bool, store:?string, mode:'basic'|'atomic', namespace:string,
- *     ttl:positive-int, metadata_wait_ms:positive-int, load_lease_ms:positive-int,
- *     max_result_bytes:positive-int, max_context_bytes:positive-int,
- *     max_aliases:positive-int, max_tags:positive-int
+ *     enabled: true, context: bool, store: string|null, mode: 'basic'|'atomic', namespace: string,
+ *     ttl: positive-int, metadata_wait_ms: positive-int, load_lease_ms: positive-int,
+ *     max_result_bytes: positive-int, max_context_bytes: positive-int,
+ *     max_aliases: positive-int, max_tags: positive-int
  * }
+ * @phpstan-type CallbackConfig array{query: QueryConfig, max_depth: positive-int, max_nodes: positive-int, model_types: array<string,string>}
  * @prompt 基础模式只支持匿名无标签查询，不能默默忽略调用者的关联要求。
  */
 final class QuerySettings
@@ -43,6 +45,106 @@ final class QuerySettings
             return null;
         }
         $settings = $container->get(ConfigInterface::class);
+        return self::policy($settings, false);
+    }
+
+    /**
+     * 独立解析闭包开关和快照限制，复用 ORM 的存储策略。
+     * @param ContainerInterface $container 当前应用容器
+     * @return CallbackConfig|null 开启后的策略，未配置或关闭时为空
+     * @throws QueryCacheConfigurationException 开关、容量、映射或共享策略无效
+     * @throws ContainerExceptionInterface 配置服务初始化失败
+     * @throws NotFoundExceptionInterface 配置服务不可用
+     * @phpstan-impure
+     * @prompt 同一容器的运行时开关可变。关闭时不解析可选后端，类型登记不能触发模型自动加载。
+     */
+    public static function resolveCallback(ContainerInterface $container): ?array
+    {
+        // 无配置服务时沿用默认关闭行为。
+        if (! $container->has(ConfigInterface::class)) {
+            return null;
+        }
+        $settings = $container->get(ConfigInterface::class);
+        $options = $settings->get('model_cache.callback_query', []);
+        // 非数组不能合并发布默认值。
+        if (! is_array($options)) {
+            throw new QueryCacheConfigurationException('Invalid model_cache.callback_query.');
+        }
+        static $defaults;
+        // 只缓存包内默认值，应用选项每次重新读取。
+        $defaults ??= (require dirname(__DIR__, 2) . '/publish/model_cache.php')['callback_query'];
+        $options += $defaults;
+        // 显式 null 和字符串开关都不能被当成关闭或启用。
+        if (! is_bool($options['enabled'])) {
+            throw new QueryCacheConfigurationException('Invalid model_cache.callback_query.enabled.');
+        }
+        // 不影响只配置了 ORM 的旧应用。
+        if (! $options['enabled']) {
+            return null;
+        }
+        // 未知键往往是拼写错误，不能静默忽略预算设置。
+        if (array_diff_key($options, $defaults)) {
+            throw new QueryCacheConfigurationException('Unknown model_cache.callback_query option.');
+        }
+        foreach (['max_depth', 'max_nodes'] as $key) {
+            // 允许缩小预算，不能突破已验证的解析器上限。
+            if (
+                // 排除数字字符串和浮点数。
+                ! is_int($options[$key])
+                // 至少要能表示根节点。
+                || $options[$key] < 1
+                // 更深或更宽的树需重新校准内存与解析深度。
+                || $options[$key] > $defaults[$key]
+            ) {
+                throw new QueryCacheConfigurationException("Invalid model_cache.callback_query.$key.");
+            }
+        }
+        $types = $options['model_types'];
+        // 只接受本地静态映射，不能调用用户提供的迭代器。
+        if (! is_array($types)) {
+            throw new QueryCacheConfigurationException('Invalid model_cache.callback_query.model_types.');
+        }
+        $seen = [];
+        foreach ($types as $type => $class) {
+            // 短名仅用于查表，真实类型和连接在使用对应节点时再核实。
+            if (
+                // 数字索引不能作为协议短名。
+                ! is_string($type)
+                // 空标识不能定位模型。
+                || $type === ''
+                // 调用者模型固定使用 self。
+                || $type === 'self'
+                // 允许 item.v1，拒绝路径或命名空间分隔符。
+                || strspn($type, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-') !== strlen($type)
+                // 禁止通过实例或工厂注入模型。
+                || ! is_string($class)
+                // 排除仅由空白或分隔符组成的类名。
+                || trim($class, " \t\r\n\0\x0B\\") === ''
+            ) {
+                throw new QueryCacheConfigurationException('Invalid model_cache.callback_query.model_types.');
+            }
+            // PHP 类名大小写不敏感，前导命名空间分隔符也不产生新类型。
+            $name = strtolower(ltrim($class, '\\'));
+            // 同一类不能对应两种编码。
+            if (isset($seen[$name])) {
+                throw new QueryCacheConfigurationException('Duplicate model_cache.callback_query.model_types.');
+            }
+            $seen[$name] = true;
+        }
+        $query = self::policy($settings, true);
+        return ['query' => $query, 'max_depth' => $options['max_depth'], 'max_nodes' => $options['max_nodes'], 'model_types' => $types];
+    }
+
+    /**
+     * 合并两种查询共享的存储、寿命和容量配置。
+     * @param ConfigInterface $settings 当前应用配置
+     * @param bool $callback 是否已经通过独立闭包开关检查
+     * @return ($callback is true ? QueryConfig : QueryConfig|null) 生效的策略或关闭的 ORM 路径
+     * @throws QueryCacheConfigurationException 共享策略无效或没有可用缓存层
+     * @prompt 只修改局部数组，禁止在常驻进程中临时切换全局 ORM 开关。
+     */
+    private static function policy(ConfigInterface $settings, bool $callback): ?array
+    {
         $query = $settings->get('model_cache.query', []);
         // 先校验开关类型，避免字符串 false 按 PHP 真值规则意外开启共享读取。
         if (
@@ -54,6 +156,10 @@ final class QuerySettings
                 && ! is_bool($query['enabled']))
         ) {
             throw new QueryCacheConfigurationException('Invalid model_cache.query.enabled.');
+        }
+        // 闭包调用已经验证自身开关，只在局部策略中标为生效。
+        if ($callback) {
+            $query['enabled'] = true;
         }
         // 缺省和显式关闭都不解析可选后端，未配置 Redis 时仍能使用原生 ORM。
         if (! ($query['enabled'] ?? false)) {
@@ -117,6 +223,33 @@ final class QuerySettings
             throw new QueryCacheConfigurationException('Check model_cache.context.enabled and model_cache.query.store.');
         }
         return $query;
+    }
+
+    /**
+     * 为闭包查询选择后端，原子模式要求显式声明支持不透明快照。
+     * @param ContainerInterface $container 当前应用容器
+     * @param QueryConfig $config 已校验的查询配置
+     * @return QueryCacheStore|CallbackQueryStore|null 基础后端、兼容的原子后端或仅请求层
+     * @throws QueryCacheConfigurationException 服务不兼容或环境不满足要求
+     * @throws NotFoundExceptionInterface 缺少 Redis 配置服务
+     * @throws ContainerExceptionInterface 容器无法提供 Redis 配置
+     * @prompt 双接口适配器按配置模式判定，旧 ORM 后端无需实现新契约。
+     */
+    public static function callbackStore(ContainerInterface $container, array $config): QueryCacheStore|CallbackQueryStore|null
+    {
+        $store = self::store($container, $config);
+        // 只有实际选择原子模式时才检查补登记能力，不向旧后端探测写入。
+        if (
+            // 仅请求层没有共享适配器。
+            $store !== null
+            // 基础后端只需原样读写字节。
+            && $config['mode'] === 'atomic'
+            // 未声明能力的适配器继续只服务旧 ORM 路径。
+            && ! $store instanceof CallbackQueryStore
+        ) {
+            throw new QueryCacheConfigurationException('Callback queries require a CallbackQueryStore in atomic mode.');
+        }
+        return $store;
     }
 
     /**

@@ -26,7 +26,7 @@ use RuntimeException;
  * @phpstan-type Entry array{verification:string,token:string,names:array<string,string>,tags:array<string,string>,payload:?string,expires:int}
  * @prompt 与生产协议对照预留、失效和发布顺序，区分提交前后错误。
  */
-final class MemoryQueryStore implements AtomicQueryCacheStore
+class MemoryQueryStore implements AtomicQueryCacheStore
 {
     public int $now = 0;
     public array $calls = [];

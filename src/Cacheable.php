@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Hyperf\ModelCache;
 
+use Closure;
 use Hyperf\Context\ApplicationContext;
 use Hyperf\Database\Exception\QueryException;
 use Hyperf\Database\Model\Builder;
@@ -25,6 +26,8 @@ use Hyperf\ModelCache\Exception\CacheException;
 use Hyperf\ModelCache\Exception\OperatorNotFoundException;
 use Hyperf\ModelCache\Exception\QueryCacheException;
 use Hyperf\ModelCache\Exception\QueryCacheInvalidArgumentException;
+use Hyperf\ModelCache\Query\CallbackBuilder;
+use Hyperf\ModelCache\Query\CallbackQuery;
 use Hyperf\ModelCache\Query\QueryCacheBuilder;
 use Hyperf\ModelCache\Query\QueryPlan;
 use LogicException;
@@ -43,6 +46,80 @@ use TypeError;
  */
 trait Cacheable
 {
+    /**
+     * 按显式业务键复用只读闭包的最终结果，命中不创建查询。
+     * @template TResult
+     * @param Closure(Builder<static>): TResult $callback 只读且可重复执行的组装逻辑
+     * @param string $key 包含业务参数和权限版本的身份
+     * @param int|null $ttl 寿命秒数，缺省使用配置
+     * @param bool $force 是否允许发布顶层空结果
+     * @param list<string> $tags 本次新增的失效分组
+     * @return TResult 本次原生结果或独立快照
+     * @throws QueryCacheInvalidArgumentException 参数无效或标签超限
+     * @throws QueryCacheException 配置或缓存协调失败
+     * @throws LogicException 递归加载、写入或路由漂移
+     * @throws Throwable 模型工厂、作用域或用户闭包失败
+     * @prompt 相同键必须始终对应同一返回契约，不从 SQL 或捕获变量推断身份。
+     */
+    public function cacheQuery(Closure $callback, string $key, ?int $ttl = null, bool $force = false, array $tags = []): mixed
+    {
+        // 只传递工厂，命中时不初始化 ORM。
+        return CallbackQuery::execute($this, $callback, $key, $ttl, $force, $tags, false, $this->callbackBuilder(...));
+    }
+
+    /**
+     * 撤销原有快照和在途加载权后执行一次只读闭包。
+     * @template TResult
+     * @param Closure(Builder<static>): TResult $callback 生成新结果的只读逻辑
+     * @param string $key 需要精确刷新的业务键
+     * @param int|null $ttl 新快照寿命秒数，缺省使用配置
+     * @param bool $force 是否允许发布顶层空结果
+     * @param list<string> $tags 非空时替换，空列表继承原分组
+     * @return TResult 本次闭包返回值
+     * @throws QueryCacheInvalidArgumentException 参数无效或标签超限
+     * @throws QueryCacheException 配置、路由或缓存协调失败
+     * @throws LogicException 递归刷新、写入或路由漂移
+     * @throws Throwable 模型工厂、作用域或用户闭包失败
+     * @prompt 刷新失败或返回不可缓存值时不得恢复旧结果。
+     */
+    public function clearQueryCache(Closure $callback, string $key, ?int $ttl = null, bool $force = false, array $tags = []): mixed
+    {
+        // 预检与接管成功后才允许执行工厂。
+        return CallbackQuery::execute($this, $callback, $key, $ttl, $force, $tags, true, $this->callbackBuilder(...));
+    }
+
+    /**
+     * 仅在本模型闭包作用域中按键或分组失效。
+     * @param string|null $key 精确键，缺省按标签并集删除
+     * @param list<string> $tags 有键时作为任一匹配条件
+     * @return bool 已确认删除或幂等成功为真，不可用或条件不匹配为假
+     * @throws QueryCacheInvalidArgumentException 缺少目标或参数无效
+     * @throws QueryCacheException 配置、路由或删除失败
+     * @throws LogicException 删除当前执行链持有的目标
+     * @throws Throwable 自定义作用域或连接解析失败
+     * @prompt 不构造查询，不删除 ORM 别名或主键缓存。
+     */
+    public function forgetQueryCache(?string $key = null, array $tags = []): bool
+    {
+        return CallbackQuery::execute($this, null, $key, null, false, $tags, false, null);
+    }
+
+    /**
+     * 仅对预检通过的标准工厂复现上游默认加载和作用域注册顺序。
+     * @return CallbackBuilder<$this> 绑定当前实例的只读构造器
+     * @throws Throwable 底层查询或作用域初始化失败
+     * @prompt 不临时改变模型的批量写标记，防止协程交错污染其他查询。
+     */
+    private function callbackBuilder(): CallbackBuilder
+    {
+        // 标准 newModelQuery 在创建底层查询后绑定调用实例。
+        $builder = new CallbackBuilder($this->newBaseQueryBuilder(), $this);
+        $builder->with($this->with);
+        $builder->withCount($this->withCount);
+        $this->registerGlobalScopes($builder);
+        return $builder;
+    }
+
     /**
      * 先失效主键缓存再从数据库刷新当前实例。
      * Force a database refresh and invalidate both cache layers.

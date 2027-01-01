@@ -5,11 +5,17 @@ declare(strict_types=1);
 require dirname(__DIR__) . '/tests/bootstrap.php';
 
 use Hyperf\Context\ApplicationContext;
+use Hyperf\Context\Context;
 use Hyperf\Contract\ConfigInterface;
+use Hyperf\Database\Model\Builder;
+use Hyperf\Database\Model\Collection;
 use Hyperf\HttpMessage\Server\Request;
 use Hyperf\HttpMessage\Server\Response;
 use Hyperf\ModelCache\Context\RequestScope;
 use Hyperf\ModelCache\Middleware\RequestCacheMiddleware;
+use Hyperf\ModelCache\Query\CallbackQuery;
+use Hyperf\ModelCache\Query\QueryCacheManager;
+use Hyperf\ModelCache\Query\Store\RedisQueryCacheStore;
 use HyperfTest\ModelCache\Support\Fixture;
 use HyperfTest\ModelCache\Support\TestEntity;
 use Psr\Http\Message\ResponseInterface;
@@ -30,12 +36,59 @@ $port = (int) ($argv[2] ?? 19501);
     $pdo->exec("INSERT INTO mc_entities(id,name,secret) VALUES(1,'smoke','invisible')");
 })();
 $server = new Swoole\Http\Server('127.0.0.1', $port, $mode);
-$server->set(['worker_num' => 2, 'log_level' => SWOOLE_LOG_WARNING, 'hook_flags' => SWOOLE_HOOK_ALL]);
-// 每个 Worker 单独初始化容器并关闭 Redis，避免跨请求共享命中掩盖请求层缺陷。
-$server->on('workerStart', static fn () => Fixture::container(['redis' => ['enabled' => false]]));
+$options = ['worker_num' => 2, 'log_level' => SWOOLE_LOG_WARNING, 'hook_flags' => SWOOLE_HOOK_ALL];
+// PROCESS 默认按连接分发，串行短连接可能反复使用同一文件描述符。
+if (
+    // BASE 的连接由各 Worker 自行接收。
+    $mode === SWOOLE_PROCESS
+    // 仅闭包长测要求轮询两个进程。
+    && getenv('MC_CALLBACK_REQUESTS')
+) {
+    $options['dispatch_mode'] = 1;
+}
+$server->set($options);
+// 同轮两个 Worker 共享随机范围，重复运行不会命中上轮结果。
+$namespace = bin2hex(random_bytes(16));
+$server->on('workerStart', static function () use ($namespace): void {
+    // 默认主键冒烟保持关闭 Redis，避免跨请求命中掩盖请求层缺陷。
+    if (! getenv('MC_CALLBACK_REQUESTS')) {
+        Fixture::container(['redis' => ['enabled' => false]]);
+        return;
+    }
+    $container = Fixture::container(['callback_query' => ['enabled' => true], 'query' => ['namespace' => $namespace, 'store' => 'smoke']]);
+    // 复用夹具创建的实际连接，避免每个请求耗费一个本地 TCP 端口。
+    $database = new Swoole\Coroutine\Channel(1);
+    // 交接前移除启动协程的引用，后续仅借用者绑定该连接。
+    $database->push((new TestEntity())->getConnection());
+    Context::destroy(Fixture::class);
+    $container->set('smoke.db', $database);
+    // 每个 Worker 独占一个连接，借用期间其他请求必须等待归还。
+    $pool = new Swoole\Coroutine\Channel(1);
+    // Redis 客户端在 Worker 启动后创建，避免跨进程共享套接字。
+    $pool->push(Fixture::redis());
+    // 使用真实的脚本适配器及借还边界。
+    $container->set('smoke', new RedisQueryCacheStore(static function (Closure $operation) use ($pool) {
+        $client = $pool->pop(2);
+        // 借用超时直接暴露连接泄漏。
+        if (! $client instanceof Redis) {
+            throw new RuntimeException('Redis borrow timed out.');
+        }
+        $counts = Context::get('smoke.counts');
+        ++$counts->borrowed;
+        try {
+            return $operation($client);
+        } finally {
+            // 即使脚本失败也要归还测试连接。
+            $pool->push($client);
+            ++$counts->returned;
+        }
+    }));
+});
 $server->on('request', static function ($request, $response): void {
     try {
         $before = Fixture::$selects;
+        $counts = (object) ['borrowed' => 0, 'returned' => 0];
+        Context::set('smoke.counts', $counts);
         $handler = new /**
              * 在真实 HTTP 请求中并发读取同一主键并返回请求统计。
              * @prompt 六次并发主键读取应只触发一次 SQL，响应结束后检查范围释放。
@@ -53,6 +106,27 @@ $server->on('request', static function ($request, $response): void {
              */
             public function handle(ServerRequestInterface $request): ResponseInterface
             {
+                // 独立长测使用相同的中间件入口，首读共享、次读请求副本。
+                if (getenv('MC_CALLBACK_REQUESTS')) {
+                    $model = new TestEntity();
+                    $capture = new stdClass();
+                    $load = static function (Builder $query) use ($capture): Collection {
+                        $capture->loaded = true;
+                        // 只有首次请求能执行这条业务 SQL。
+                        return $query->where('id', 1)->get();
+                    };
+                    // 仅保留弱引用，避免测试本身延长被观察对象寿命。
+                    Context::set('smoke.refs', array_map(WeakReference::create(...), [$capture, $load, RequestScope::current(), RequestScope::current()->queries()]));
+                    $first = $model->cacheQuery($load, 'worker', tags: ['group']);
+                    $first->pop();
+                    $second = $model->cacheQuery($load, 'worker', tags: ['group']);
+                    // 第二次读取必须恢复完整模型集合。
+                    if ($second->first()?->getAttribute('name') !== 'smoke') {
+                        throw new RuntimeException('Bad callback snapshot.');
+                    }
+                    // 返回当前进程编号，便于分别跟踪两个 Worker 的内存。
+                    return (new Response())->withContent(json_encode(['pid' => getmypid()], JSON_THROW_ON_ERROR));
+                }
                 $tasks = [];
                 for ($i = 0; $i < 6; ++$i) {
                     // 同一请求的子任务读取同一主键，要求合并底层 SQL 而各自获得可用模型。
@@ -76,12 +150,47 @@ $server->on('request', static function ($request, $response): void {
         };
         // 从当前 Worker 的容器读取真实中间件配置，避免测试绕过请求开关。
         $middleware = new RequestCacheMiddleware(ApplicationContext::getContainer()->get(ConfigInterface::class));
-        // 通过中间件运行整个处理器，才能在返回后检查请求范围释放。
-        $result = $middleware->process(new Request('GET', '/'), $handler);
+        // 主键并发测试仍由每个子协程独立解析连接。
+        if (getenv('MC_CALLBACK_REQUESTS')) {
+            // 仅长测容器提供独占数据库连接池。
+            $database = ApplicationContext::getContainer()->get('smoke.db');
+            $connection = $database->pop(2);
+            // 连接丢失时不得回退到按请求新建连接。
+            if (! $connection) {
+                throw new RuntimeException('Database borrow timed out.');
+            }
+            Context::set(Fixture::class, $connection);
+            try {
+                // 让一次请求内的模型和复放模板看到同一条连接。
+                $result = $middleware->process(new Request('GET', '/'), $handler);
+            } finally {
+                // 请求结束后撤销绑定，再把连接交给下一个请求。
+                Context::destroy(Fixture::class);
+                $database->push($connection);
+            }
+        } else {
+            // 默认冒烟不介入夹具的连接生命周期。
+            $result = $middleware->process(new Request('GET', '/'), $handler);
+        }
         // 解码处理器返回的范围内统计，再补充退出后才能取得的查询增量与释放状态。
         $data = json_decode((string) $result->getBody(), true, flags: JSON_THROW_ON_ERROR);
         $data['queries'] = Fixture::$selects - $before;
         $data['released'] = RequestScope::current() === null;
+        // 统计完成时中间件已关闭请求，不能继续持有快照或业务闭包。
+        if (isset($database)) {
+            // 串行验收中每次响应前连接池都应恢复到初始容量。
+            $data['db_idle'] = $database->length();
+            $data['borrowed'] = $counts->borrowed;
+            $data['returned'] = $counts->returned;
+            // 同键后续请求不能继承已经结束的执行链。
+            $data['stack'] = count(Context::get(CallbackQuery::class, []));
+            $data['before_gc'] = memory_get_usage();
+            gc_collect_cycles();
+            $data['after_gc'] = memory_get_usage();
+            // 模型连接由 HTTP 协程上下文管理，这里仅检查缓存拥有的对象。
+            $data['retained'] = count(array_filter(Context::get('smoke.refs'), static fn (WeakReference $ref) => $ref->get() !== null));
+            $data['metrics'] = QueryCacheManager::counters();
+        }
         $response->header('Content-Type', 'application/json');
         // 统一编码内外两阶段的观测值，供外部测试器核对每次请求的独立性。
         $response->end(json_encode($data, JSON_THROW_ON_ERROR));

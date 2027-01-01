@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace HyperfTest\ModelCache\Integration;
 
 use Closure;
+use Hyperf\ModelCache\Query\CallbackCodec;
 use HyperfTest\ModelCache\Support\Fixture;
 use HyperfTest\ModelCache\Support\TestEntity;
 use Hyperf\Database\Exception\QueryException;
@@ -15,6 +16,7 @@ use Hyperf\ModelCache\Exception\QueryCacheKeyConflictException;
 use Hyperf\ModelCache\Exception\QueryCacheSerializationException;
 use Hyperf\ModelCache\Exception\QueryCacheStorageException;
 use Hyperf\ModelCache\Query\QueryCacheBuilder;
+use Hyperf\ModelCache\Query\QueryCacheManager;
 use Hyperf\ModelCache\Query\QueryPlan;
 use Hyperf\ModelCache\Query\QuerySnapshot;
 use Hyperf\ModelCache\Query\Store\ForgetTarget;
@@ -105,6 +107,317 @@ final class RedisQueryStoreTest extends TestCase
     }
 
     /**
+     * 同一请求按组删除时，共享命中的关联可能还在返回途中。
+     * @param bool $cluster 是否使用三主集群
+     * @return void
+     * @throws Throwable 共享操作或协程屏障失败
+     * @prompt 读取者没有显式传标签，只有后端响应能说明旧值属于哪个组。
+     */
+    #[DataProvider('servers')]
+    public function testCallbackGroupDeletionDuringHit(bool $cluster): void
+    {
+        $container = Fixture::container(['callback_query' => ['enabled' => true], 'query' => ['namespace' => $this->scope, 'store' => 'query.redis']]);
+        $client = $this->client($cluster);
+        $ready = new \Hyperf\Engine\Channel(1);
+        $resume = new \Hyperf\Engine\Channel(1);
+        $state = (object) ['pause' => false, 'calls' => 0];
+        // 仅暂停 Lua 已执行完毕的第一次命中，删除可以继续使用空闲连接。
+        $store = new RedisQueryCacheStore(static function (Closure $operation) use ($client, $ready, $resume, $state) {
+            ++$state->calls;
+            $reply = $operation($client);
+            // 先解除屏障开关，避免同请求删除也被挂起。
+            if ($state->pause) {
+                $state->pause = false;
+                $ready->push(true);
+                // 确认删除方已经放行响应。
+                self::assertTrue($resume->pop(3));
+            }
+            return $reply;
+        });
+        $container->set('query.redis', $store);
+        $model = new TestEntity();
+        $model->cacheQuery(static fn () => 1, 'late', tags: ['group']);
+        RequestScope::run(static function () use ($model, $ready, $resume, $state): void {
+            $model->cacheQuery(static fn () => 3, 'other', tags: ['unrelated']);
+            $state->pause = true;
+            // 子协程和删除方共用请求索引，旧结果只能交给原调用者。
+            $task = RequestScope::spawn(static fn () => $model->cacheQuery(static fn () => 0, 'late'));
+            try {
+                // 删除必须在共享响应返回之前完成。
+                self::assertTrue($ready->pop(3));
+                // 仅按组失效，不提供可用于定位占位的指纹。
+                self::assertTrue($model->forgetQueryCache(tags: ['group']));
+            } finally {
+                $resume->push(true);
+            }
+            // 已经完成的读取仍返回原结果。
+            self::assertSame(1, $task->await());
+            $calls = $state->calls;
+            // 无关的已确认副本不能因同模型组删除被连带清空。
+            self::assertSame(3, $model->cacheQuery(static fn () => 0, 'other'));
+            self::assertSame($calls, $state->calls);
+            // 后续读取不能复用迟到的旧响应。
+            self::assertSame(2, $model->cacheQuery(static fn () => 2, 'late'));
+        });
+    }
+
+    /**
+     * 独立进程删除共享值后，本地副本只能在原关联内复用。
+     * @param bool $cluster 是否使用三主集群
+     * @return void
+     * @throws Throwable 进程启动或共享存储失败
+     * @prompt 新请求先加载不同值，再对持有旧值的请求补标签，检验实际登记的代次。
+     */
+    #[DataProvider('servers')]
+    public function testCallbackExternalDeletion(bool $cluster): void
+    {
+        $container = Fixture::container(['callback_query' => ['enabled' => true], 'query' => ['namespace' => $this->scope, 'store' => 'query.redis']]);
+        // 每个进程独立连接同一部署。
+        $container->set('query.redis', $this->store($this->client($cluster)));
+        $model = new TestEntity();
+        RequestScope::run(function () use ($model, $cluster): void {
+            $model->cacheQuery(static fn () => 1, 'old', tags: ['original']);
+            // 子进程必须明确选中同一拓扑。
+            $server = $cluster ? 'cluster' : 'single';
+            $worker = proc_open([PHP_BINARY, __DIR__ . '/../Support/query-worker.php', $this->scope, $server, 'callback-delete'], [0 => ['pipe', 'r'], 1 => STDOUT, 2 => STDERR], $pipes);
+            self::assertIsResource($worker);
+            fclose($pipes[0]);
+            // 等待删除确认后再读取旧请求。
+            self::assertSame(0, proc_close($worker));
+            // 已有标签可继续复用原期限内的本地副本。
+            self::assertSame(1, $model->cacheQuery(static fn () => 0, 'old', tags: ['original']));
+            // 新请求看不到已删除的结果。
+            self::assertSame(2, RequestScope::run(static fn () => $model->cacheQuery(static fn () => 2, 'old')));
+            // 原请求补登记必须转向共享层的新一代。
+            self::assertSame(2, $model->cacheQuery(static fn () => 0, 'old', tags: ['added']));
+            // 已删除的旧标签不能随本地副本复活。
+            self::assertFalse($model->forgetQueryCache('old', ['original']));
+            // 补登记只绑定当前代次。
+            self::assertTrue($model->forgetQueryCache('old', ['added']));
+        });
+    }
+
+    /**
+     * 通过公开入口跨请求复放集合并验证补登记及条件删除。
+     * @param bool $cluster 是否使用三主集群
+     * @return void
+     * @throws Throwable 真实数据库或共享存储失败
+     * @prompt 热读闭包返回不同的哨兵，避免因数据库数据相同而误判命中。
+     */
+    #[DataProvider('servers')]
+    public function testSharedCallbackCollection(bool $cluster): void
+    {
+        $container = Fixture::container(['callback_query' => ['enabled' => true], 'query' => ['namespace' => $this->scope, 'store' => 'query.redis']]);
+        // 复用正式 Lua 适配器。
+        $container->set('query.redis', $this->store($this->client($cluster)));
+        // 固定到已有隔离表。
+        $model = (new TestEntity())->setTable('user');
+        $miss = static fn () => new \Hyperf\Database\Model\Collection();
+        // 请求结束后只允许共享层提供结果。
+        $cold = RequestScope::run(static fn () => $model->cacheQuery(static fn ($q) => $q->where('id', 1)->get(), 'rows', tags: ['a']));
+        $cold->pop();
+        RequestScope::run(function () use ($model, $miss): void {
+            $hot = $model->cacheQuery($miss, 'rows', tags: ['b']);
+            self::assertInstanceOf(\Hyperf\Database\Model\Collection::class, $hot);
+            // 保留模型类型及原始主键。
+            self::assertInstanceOf(TestEntity::class, $hot->first());
+            $calls = $this->calls;
+            $hot->pop();
+            // 已登记的标签从请求副本直接复放。
+            self::assertCount(1, $model->cacheQuery($miss, 'rows', tags: ['a', 'b']));
+            self::assertSame($calls, $this->calls);
+        });
+        // 无请求范围时刷新仍应继承两份标签。
+        $model->clearQueryCache(static fn () => null, 'rows', force: true);
+        // 合法空值应直接命中。
+        self::assertNull($model->cacheQuery($miss, 'rows'));
+        // 标签不匹配不能删除。
+        self::assertFalse($model->forgetQueryCache('rows', ['c']));
+        // 补登记的分组仍然有效。
+        self::assertTrue($model->forgetQueryCache('rows', ['b']));
+        // 删除后可重新占用同一个键。
+        self::assertSame(2, $model->cacheQuery(static fn () => 2, 'rows', tags: ['a']));
+        // 按组删除使该键失效。
+        self::assertTrue($model->forgetQueryCache(tags: ['a']));
+        // 旧载荷不可再命中。
+        self::assertSame(3, $model->cacheQuery(static fn () => 3, 'rows'));
+    }
+
+    /**
+     * 三个独立请求依次接管同一指纹，再逆序发布。
+     * @param bool $cluster 是否使用三主集群
+     * @return void
+     * @throws Throwable 共享协调或屏障失败
+     * @prompt 分别验证最新发布、精确删除和标签删除，避免请求层掩盖 Redis 竞争。
+     */
+    #[DataProvider('servers')]
+    public function testCallbackReversePublication(bool $cluster): void
+    {
+        $container = Fixture::container(['callback_query' => ['enabled' => true], 'query' => ['namespace' => $this->scope, 'store' => 'query.redis', 'metadata_wait_ms' => 10]]);
+        // 各次操作仅在回源阶段暂停，不占用 Redis 连接。
+        $container->set('query.redis', $this->store($this->client($cluster)));
+        $model = new TestEntity();
+        foreach (['publish', 'key', 'tag'] as $key) {
+            RequestScope::run(static function () use ($model, $key): void {
+                $ready = new \Hyperf\Engine\Channel(1);
+                $tasks = $gates = [];
+                foreach ([1, 2, 3] as $value) {
+                    $gate = $gates[$value] = new \Hyperf\Engine\Channel(1);
+                    $load = static function () use ($ready, $gate, $value): int {
+                        $ready->push($value);
+                        // 确认后继已经完成接管。
+                        self::assertTrue($gate->pop(3));
+                        return $value;
+                    };
+                    // 子任务使用独立请求账本，只有 Redis 能撤销前任许可。
+                    $tasks[$value] = RequestScope::spawn(static fn () => RequestScope::run(static fn () => $value === 1
+                        ? $model->cacheQuery($load, $key, tags: ['group'])
+                        : $model->clearQueryCache($load, $key)));
+                    // 确认已取得许可再启动下一次刷新。
+                    self::assertSame($value, $ready->pop(2));
+                }
+                // 同一轮中无标签降级和带标签拒绝各计一次超时。
+                $timeouts = QueryCacheManager::counters()['callback_wait_timeout'] ?? 0;
+                // 等待超时后无标签读可独立回源，不能发布。
+                self::assertSame(4, $model->cacheQuery(static fn () => 4, $key));
+                $invoked = false;
+                try {
+                    // 调用既不能执行闭包，也不能返回独立回源的 4。
+                    $model->cacheQuery(static function () use (&$invoked): int {
+                        $invoked = true;
+                        return 4;
+                    }, $key, tags: ['wait']);
+                    self::fail('Expected metadata timeout.');
+                } catch (QueryCacheStorageException $error) {
+                    // 带标签调用必须保留原持有者。
+                    self::assertSame('metadata_wait', $error->stage);
+                    self::assertFalse($invoked);
+                }
+                // 只统计终止等待，不能把每次退避也算作超时。
+                self::assertSame($timeouts + 2, QueryCacheManager::counters()['callback_wait_timeout']);
+                // 精确删除使所有在途令牌失效。
+                if ($key === 'key') {
+                    // 三个加载者均在回源中。
+                    self::assertTrue($model->forgetQueryCache($key));
+                } elseif ($key === 'tag') {
+                    // 刷新继承的标签也能撤销当前许可。
+                    self::assertTrue($model->forgetQueryCache(tags: ['group']));
+                }
+                foreach ([3, 2, 1] as $value) {
+                    $gates[$value]->push(true);
+                    // 迟到结果只对自己的调用方可见。
+                    self::assertSame($value, $tasks[$value]->await());
+                }
+                // 同一请求还需证明超时返回的 4 没有被提升。
+                self::assertSame($key === 'publish' ? 3 : 5, $model->cacheQuery(static fn () => 5, $key));
+            });
+        }
+    }
+
+    /**
+     * 暂停补登记的候选读取，在另一个请求中换代并耗尽本地预算。
+     * @param bool $cluster 是否使用三主集群
+     * @return void
+     * @throws Throwable 共享协调或屏障失败
+     * @prompt 旧验证不能作用于新载荷，提升失败后也不能保留旧副本。
+     */
+    #[DataProvider('servers')]
+    public function testCallbackRegistrationRace(bool $cluster): void
+    {
+        $container = Fixture::container(['callback_query' => ['enabled' => true], 'query' => ['namespace' => $this->scope, 'store' => 'query.redis']]);
+        $client = $this->client($cluster);
+        $ready = new \Hyperf\Engine\Channel(1);
+        $resume = new \Hyperf\Engine\Channel(1);
+        $candidates = 0;
+        // 只在首个候选读完后暂停，借出的客户端已完成操作。
+        $container->set('query.redis', new RedisQueryCacheStore(static function (Closure $op) use ($client, $ready, $resume, &$candidates) {
+            $reply = $op($client);
+            // 排除连接检查和非候选回复。
+            if (
+                // 忽略连接检查的布尔结果。
+                is_array($reply)
+                // 仅新增标签才需要二次校验。
+                && $reply[0] === 'candidate'
+                // 后续候选计数但不再阻塞。
+                && ++$candidates === 1
+            ) {
+                $ready->push(true);
+                $resume->pop(3);
+            }
+            return $reply;
+        }));
+        $model = new TestEntity();
+        RequestScope::run(static function () use ($model, $ready, $resume, $container): void {
+            $model->cacheQuery(static fn () => 1, 'race');
+            // 旧副本存在时补标签仍须回共享层。
+            $task = RequestScope::spawn(static fn () => $model->cacheQuery(static fn () => 0, 'race', tags: ['new']));
+            // 等待首次候选已读出。
+            self::assertTrue($ready->pop(2));
+            try {
+                // 用独立请求改变候选代次。
+                RequestScope::run(static fn () => $model->clearQueryCache(static fn () => 2, 'race'));
+            } finally {
+                $resume->push(true);
+            }
+            // 新代次必须重新验证和补登记。
+            self::assertSame(2, $task->await());
+            // 后端可继续补登记，本地不再允许提升。
+            $container->get(\Hyperf\Contract\ConfigInterface::class)->set('model_cache.query.max_context_bytes', 1);
+            // 共享确认仍然有效。
+            self::assertSame(2, $model->cacheQuery(static fn () => 0, 'race', tags: ['more']));
+            // 外部刷新使本地残留容易辨认。
+            RequestScope::run(static fn () => $model->clearQueryCache(static fn () => 3, 'race'));
+            // 不得命中之前的 2。
+            self::assertSame(3, $model->cacheQuery(static fn () => 0, 'race'));
+        });
+        self::assertSame(3, $candidates);
+    }
+
+    /**
+     * 共享层独用时，匿名读等待首个加载者发布。
+     * @param bool $cluster 是否使用三主集群
+     * @return void
+     * @throws Throwable 存储或协程屏障失败
+     * @prompt 必须观察到真实 busy 响应再放行加载者，防止串行命中掩盖等待策略。
+     */
+    #[DataProvider('servers')]
+    public function testCallbackWaitForOwner(bool $cluster): void
+    {
+        $container = Fixture::container(['context' => ['enabled' => false], 'callback_query' => ['enabled' => true], 'query' => ['namespace' => $this->scope, 'store' => 'query.redis']]);
+        $reader = $this->client($cluster);
+        $writer = $this->client($cluster);
+        $waiting = \Swoole\Coroutine::getCid();
+        $gate = new \Hyperf\Engine\Channel(1);
+        $ready = new \Hyperf\Engine\Channel(1);
+        // Redis 返回忙状态时才允许首次回源结束。
+        $container->set('query.redis', new RedisQueryCacheStore(static function (Closure $op) use ($reader, $writer, $waiting, $gate) {
+            // 父协程重试读取时子协程可能仍在发布，不能共享同一套接字。
+            $reply = $op(\Swoole\Coroutine::getCid() === $waiting ? $reader : $writer);
+            // 第一个忙响应解除回源屏障。
+            if ($reply === ['busy']) {
+                $gate->push(true, 0.01);
+            }
+            return $reply;
+        }));
+        $model = new TestEntity();
+        RequestScope::run(static function () use ($model, $gate, $ready): void {
+            // 受管协程只负责生命周期，请求缓存已关闭。
+            $owner = RequestScope::spawn(static fn () => $model->cacheQuery(static function () use ($gate, $ready): int {
+                $ready->push(true);
+                // 超时必须报告未进入共享等待。
+                self::assertTrue($gate->pop(2));
+                return 1;
+            }, 'wait'));
+            // 首个持有者取得许可后启动竞争。
+            self::assertTrue($ready->pop(2));
+            // 无标签读不能直接独立回源。
+            self::assertSame(1, $model->cacheQuery(static fn () => 2, 'wait'));
+            // 原加载者也取得同一结果。
+            self::assertSame(1, $owner->await());
+        });
+    }
+
+    /**
      * 直接构造协议目标，用可读短名称定位 Redis 字段，跳过 ORM 的摘要转换。
      * @param string $id 模拟查询身份的种子
      * @param string|null $name 测试别名，匿名时为空
@@ -130,6 +443,68 @@ final class RedisQueryStoreTest extends TestCase
         $query = TestEntity::query();
         self::assertInstanceOf(QueryCacheBuilder::class, $query);
         return $query;
+    }
+
+    /**
+     * 验证闭包候选补标签、竞争接管和校验前后换代。
+     * @param bool $cluster 是否使用集群连接
+     * @return void
+     * @throws Throwable 测试连接、预留或候选校验失败
+     * @prompt 在第二次借用客户端时精确插入刷新，旧候选不得给后继结果登记标签。
+     */
+    #[DataProvider('servers')]
+    public function testCallbackRegistration(bool $cluster): void
+    {
+        $client = $this->client($cluster);
+        $store = $this->store($client);
+        $id = md5('callback');
+        $verification = hash('sha256', 'callback');
+        $probe = new CallbackCodec([], $verification, '/');
+        $target = fn (array $tags) => new QueryTarget($this->scope, $id, $verification, null, $tags, 16, 32, 1048576, validator: $probe);
+        $plain = $target([]);
+        $first = $store->acquire($plain, false, 30000)->permit;
+        self::assertNotNull($first);
+        $busy = $store->acquire($plain, false, 30000);
+        self::assertNull($busy->hit);
+        self::assertNull($busy->permit);
+        $owner = $store->acquire($plain, true, 30000)->permit;
+        self::assertNotNull($owner);
+        $payload = $probe->encode(null);
+        self::assertNotNull($payload);
+        // 新许可生效后，旧加载即使先返回也已失去发布资格。
+        self::assertSame(PublishResult::Superseded, $store->publish($first, $payload, 60));
+        // 合法 null 必须与尚未发布的预留分开处理。
+        self::assertSame(PublishResult::Published, $store->publish($owner, $payload, 60));
+        $tag = hash('sha256', 'one');
+        $tagged = $target([$tag]);
+        $hit = $store->acquire($tagged, false, 30000)->hit;
+        self::assertNotNull($hit);
+        self::assertSame([$tag], $hit->tags);
+        self::assertSame($payload, $hit->payload);
+        $calls = 0;
+        $next = $probe->encode(['new']);
+        self::assertNotNull($next);
+        $interleaved = new RedisQueryCacheStore(static function (Closure $operation) use (&$calls, $client, $store, $plain, $next) {
+            // 首次为取得候选，第二次为复核提交；启动校验单独计数。
+            if (++$calls === 2) {
+                $permit = $store->acquire($plain, true, 30000)->permit;
+                self::assertNotNull($permit);
+                // 刷新未给新标签，应继承首个标签。
+                self::assertSame(PublishResult::Published, $store->publish($permit, $next, 60));
+            }
+            return $operation($client);
+        });
+        $interleaved->verify();
+        $calls = 0;
+        // 在候选核验后换代，后端只能返回 busy。
+        $lost = $interleaved->acquire($target([hash('sha256', 'two')]), false, 30000);
+        self::assertSame(2, $calls);
+        self::assertNull($lost->hit);
+        self::assertNull($lost->permit);
+        $current = $store->acquire($plain, false, 30000)->hit;
+        self::assertNotNull($current);
+        self::assertSame($next, $current->payload);
+        self::assertSame([$tag], $current->tags);
     }
 
     /**

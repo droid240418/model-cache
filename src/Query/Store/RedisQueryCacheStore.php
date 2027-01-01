@@ -21,7 +21,7 @@ use TypeError;
  * @phpstan-type ScriptArgs array{token?:string,refresh?:bool,leaseMs?:int,validatedToken?:string,bindings?:array<string,string>,versions?:array<string,string>,ttl?:int}
  * @prompt 两次登记调用之间可能换代，校验后必须复核令牌，及时归还连接。
  */
-final class RedisQueryCacheStore implements AtomicQueryCacheStore
+final class RedisQueryCacheStore implements CallbackQueryStore
 {
     private readonly string $script;
     private bool $verified = false;
